@@ -2,20 +2,24 @@
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-05
+
+**Highlights:** Avoid duplicate answer generation, improve retrieval and sign-in recovery, and reject compromised certificate keys.
+
+- Reuse completed tool-loop answers instead of generating them twice, while keeping streamed fallback answers and making refusals visible without another model request.
+
+- Reject compromised certificate keys in the local Worker runtime and show a retryable sign-in error when OpenClaw ID cannot be reached securely, without creating a session. Thanks @joshavant (#32).
+
+- Recover from non-object model tool arguments and time out stalled OpenClaw ID token bodies instead of leaving sign-in pending.
+- Read GitHub search results by their displayed URLs and preserve later JSONL records when indexes arrive in large network chunks.
+
+- Retain Worker warning and error logs for diagnosing chat failures, with request query strings redacted and routine invocation logging disabled.
+
 - Pin the shared source-release workflow to a reviewed commit with complete release listing and exact-byte draft retry checks.
 
 - Preserve the native GitHub Actions job budget for CodeQL scans.
 
 - Batch main CodeQL analysis weekly while preserving PR and manual scans.
-
-- Reject compromised certificate keys in the local Worker runtime and show a retryable sign-in error when OpenClaw ID cannot be reached securely, without creating a session. Thanks @joshavant (#32).
-
-- Retain Worker warning and error logs for diagnosing chat failures, with request query strings redacted and routine invocation logging disabled.
-
-- Reuse completed tool-loop answers instead of generating them twice, while keeping streamed fallback answers and making refusals visible without another model request.
-
-- Recover from non-object model tool arguments and time out stalled OpenClaw ID token bodies instead of leaving sign-in pending.
-- Read GitHub search results by their displayed URLs and preserve later JSONL records when indexes arrive in large network chunks.
 
 ## 0.2.0 - 2026-09-14
 
