@@ -46,6 +46,11 @@ in `openclaw/openclaw:docs/**`.
 
 ## Change Rules
 
+- Omit explanatory source comments by default. Use clear names and code to express intent. Test important invariants
+  such as the retrieval facts given to the prompt.
+- When removing comments, preserve documentation, licenses, legal notices, shebangs and machine-readable directives,
+  including compiler, build, lint, type and coverage annotations. Remove blank lines and trailing spaces left by the
+  deleted comments.
 - Retrieval/tool/prompt behavior: update `src/retrieval.ts`, `src/worker.ts`, `src/prompt.ts`, and smoke/tests together when needed.
 - Export schema changes: update `scripts/export-workspace.ts`, `src/types.ts`, `src/retrieval.ts`, and `scripts/smoke.ts`.
 - Auth/session changes: keep GitHub verification and cookie signing server-side; never log secrets.
