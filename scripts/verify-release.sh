@@ -13,7 +13,6 @@ npm ci
 npm run build
 npm run lint
 npm run format:check
-# The exact-commit push CI gates the full docs/source/Gitcrawl export as well.
 ASK_MOLTY_SKIP_EXPORT_SMOKE=1 npm run smoke
 build_dir="$(mktemp -d)"
 trap 'rm -rf "$build_dir"' EXIT
