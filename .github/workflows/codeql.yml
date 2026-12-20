@@ -9,7 +9,6 @@ on:
 permissions:
   contents: read
 
-# Keep scheduled scans running; only superseded PR scans should be cancelled.
 concurrency:
   group: codeql-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
