@@ -143,14 +143,12 @@ Use workspace tools if you need to search or read exact files before answering.`
     const response = await openAI(env, messages, true);
     const choice = response.choices?.[0];
     const assistant = choice?.message;
-    // A refusal is terminal even if no ordinary answer was returned.
     if (assistant?.refusal?.trim()) return compactGithubLinks(assistant.refusal);
     if (choice?.finish_reason === "content_filter")
       throw new Error("OpenAI response was blocked by content filtering");
     if (!assistant) break;
     const calls = assistant.tool_calls ?? [];
     if (!calls.length) {
-      // The tool-enabled completion already answered; do not generate it again.
       if (choice?.finish_reason === "stop" && assistant.content?.trim())
         return compactGithubLinks(assistant.content);
       break;
