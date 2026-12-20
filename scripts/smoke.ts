@@ -444,23 +444,31 @@ async function smokeJsonlChunkBoundaries(): Promise<void> {
   const sourceIndexUrl = "https://example.test/chunks/source-index.jsonl";
   const filler = `${JSON.stringify({ path: "src/filler.ts", search: "unrelated" })}\n`;
   const target = JSON.stringify({ path: "src/needle.ts", search: "chunkneedle" });
-  // Many short lines in one chunk must not trigger the incomplete-line cap.
   const text = filler.repeat(Math.ceil(1_100_000 / filler.length)) + target;
   const bytes = new TextEncoder().encode(text);
-  for (const chunkSize of [4096, 1_100_000, bytes.byteLength]) {
+  const limit = 1_048_576;
+  const unfinished = (size: number) => new TextEncoder().encode(`${" ".repeat(size)}\n${target}`);
+  for (const [input, chunkSize, expected] of [
+    [bytes, 4096, true],
+    [bytes, 1_100_000, true],
+    [bytes, bytes.byteLength, true],
+    [unfinished(limit), limit, true],
+    [unfinished(limit + 1), limit + 1, false],
+  ] as const) {
     await withMockNetwork(
       async (url) =>
         url === sourceIndexUrl
-          ? new Response(trackedBytes(bytes, { bytes: 0 }, chunkSize))
+          ? new Response(trackedBytes(input, { bytes: 0 }, chunkSize))
           : new Response("missing", { status: 404 }),
       async () => {
         const files = await buildWorkspace(
           { OPENAI_API_KEY: "test", SOURCE_INDEX_URL: sourceIndexUrl },
           "chunkneedle",
         );
-        assert.ok(
+        assert.equal(
           files.some((file) => file.path === "src/needle.ts"),
-          `last JSONL record missing with ${chunkSize}-byte chunks`,
+          expected,
+          `unexpected last JSONL record visibility with ${chunkSize}-byte chunks`,
         );
       },
     );
