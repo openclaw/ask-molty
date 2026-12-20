@@ -53,8 +53,6 @@ jobs:
           mkdir clawdbot5
           tar -xzf "$archive" --strip-components=1 -C clawdbot5
           git -C clawdbot5 init --quiet
-          # The exporter only needs Git's tracked-file index; intent-to-add
-          # avoids duplicating the full source snapshot into Git objects.
           git -C clawdbot5 add --intent-to-add --force --all
 
       - name: Create gitcrawl fixture
