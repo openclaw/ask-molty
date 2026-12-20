@@ -14,7 +14,6 @@ export const retrievalTimeouts = {
 export const maxWorkspaceTextBytes = 16_000_000;
 export const maxJsonlStreamBytes = 24_000_000;
 export const maxSourceRawChars = 12_000;
-// A valid UTF-8 scalar needs at most three bytes per UTF-16 code unit.
 export const maxSourceRawBytes = maxSourceRawChars * 3;
 
 interface RecordSelection {
@@ -492,7 +491,6 @@ async function selectJsonlStream(
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) processLine(line);
-      // Limit the unfinished line, not a chunk containing many complete records.
       if (buffer.length > 1_048_576) {
         buffer = "";
         break;
