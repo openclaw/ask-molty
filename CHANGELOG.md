@@ -2,9 +2,15 @@
 
 ## Unreleased
 
-- Require a seven-day release age for new npm dependency resolutions.
+## 0.2.2 - 2026-12-21
+
+**Highlights:** Large Gitcrawl workspaces now export without hitting command-line limits. Worker tooling updates include six security fixes.
 
 - Fix workspace exports that failed with `E2BIG` when Gitcrawl contained too many thread IDs for a single SQLite command-line argument.
+- Update Worker tooling to resolve six findings from `npm audit`, five rated high and one moderate (#45).
+- Require a seven-day release age for new npm dependency resolutions.
+
+Thanks @vincentkoc for the dependency safeguard and the retrieval regression test (#48, #41).
 
 ## 0.2.1 - 2026-12-05
 
