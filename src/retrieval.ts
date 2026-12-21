@@ -4,9 +4,9 @@ const docsCorpusUrl = "https://docs.openclaw.ai/llms-full.txt";
 const docsCorpusFallbackUrl = "https://docs.openclaw.ai/.well-known/llms-full.txt";
 const docsSearchIndexUrl = "https://docs.openclaw.ai/docs-search.json";
 const sourceIndexUrl = "https://docs.openclaw.ai/source-index.jsonl";
-const githubIndexUrl =
+export const githubIndexUrl =
   "https://github.com/openclaw/ask-molty/releases/download/workspace-latest/github-search.jsonl";
-const workspaceManifestUrl = "https://docs.openclaw.ai/ask-molty/workspace-manifest.json";
+const minDocsLength = 1000;
 const loadTextRetryDelaysMs = [150, 450];
 export const retrievalTimeouts = {
   headerMs: 60_000,
@@ -75,18 +75,6 @@ export async function buildWorkspace(env: Env, query: string): Promise<Workspace
   return dedupeWorkspace(files).slice(0, 32);
 }
 
-export async function readWorkspaceArtifact(env: Env, workspacePath: string): Promise<string> {
-  const manifest = await loadJson<WorkspaceManifest>(
-    env.WORKSPACE_MANIFEST_URL ?? workspaceManifestUrl,
-  ).catch(() => null);
-  const entry = manifest?.files?.[workspacePath.replace(/^\/+/, "")];
-  if (!entry?.url) throw new Error(`workspace file not found: ${workspacePath}`);
-  return loadText(
-    new URL(entry.url, manifest?.baseUrl ?? "https://docs.openclaw.ai/").toString(),
-    1,
-  );
-}
-
 export function searchWorkspace(
   files: WorkspaceFile[],
   query: string,
@@ -131,22 +119,18 @@ export function workspaceContext(files: WorkspaceFile[]): string {
     .join("\n\n---\n\n");
 }
 
-async function loadText(
-  url: string,
-  minLength: number,
-  retryDelaysMs: readonly number[] = [],
-): Promise<string> {
+async function loadDocsText(url: string): Promise<string> {
   const cache = caches.default;
   const key = new Request(url, { method: "GET" });
   const cached = await cache.match(key);
   if (cached?.ok) return readCappedText(cached, url, maxWorkspaceTextBytes, "strict");
   let lastError: unknown;
-  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+  for (let attempt = 0; attempt <= loadTextRetryDelaysMs.length; attempt += 1) {
     try {
       const response = await fetchWithHeaderTimeout(url);
       if (!response.ok) throw new Error(`Unable to load ${url}: ${response.status}`);
       const text = await readCappedText(response, url, maxWorkspaceTextBytes, "strict");
-      if (text.startsWith("<!DOCTYPE html>") || text.length < minLength)
+      if (text.startsWith("<!DOCTYPE html>") || text.length < minDocsLength)
         throw new Error(`Invalid text from ${url}`);
       await cache.put(
         key,
@@ -156,7 +140,7 @@ async function loadText(
     } catch (error) {
       lastError = error;
       if (isByteCapError(error) || isTimeoutError(error)) break;
-      const delay = retryDelaysMs[attempt];
+      const delay = loadTextRetryDelaysMs[attempt];
       if (delay) await sleep(delay);
     }
   }
@@ -201,31 +185,22 @@ async function readCappedText(
   }
 
   const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    const bytes = new TextEncoder().encode(text);
-    if (bytes.byteLength <= maxBytes) return text;
-    if (mode === "prefix") return new TextDecoder().decode(bytes.subarray(0, maxBytes));
-    throw byteCapError(url, maxBytes);
-  }
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let remaining = maxBytes;
+  let text = "";
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
-    if (!value?.byteLength) continue;
-    const remaining = maxBytes - total;
+    if (done) return text + decoder.decode();
     if (value.byteLength > remaining) {
-      if (mode === "prefix" && remaining > 0) chunks.push(value.subarray(0, remaining));
+      const suffix = mode === "prefix" ? decoder.decode(value.subarray(0, remaining)) : "";
       await reader.cancel();
-      if (mode === "prefix") return decodeUtf8(chunks);
-      throw byteCapError(url, maxBytes);
+      if (mode === "strict") throw byteCapError(url, maxBytes);
+      return text + suffix;
     }
-    chunks.push(value);
-    total += value.byteLength;
+    text += decoder.decode(value, { stream: true });
+    remaining -= value.byteLength;
   }
-  return decodeUtf8(chunks);
 }
 
 function byteCapError(url: string, maxBytes: number): Error {
@@ -236,27 +211,16 @@ function isByteCapError(error: unknown): boolean {
   return error instanceof Error && / exceeds \d+ bytes$/.test(error.message);
 }
 
-function isTimeoutError(error: unknown): boolean {
+export function isTimeoutError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
-function decodeUtf8(chunks: Uint8Array[]): string {
-  const total = chunks.reduce((n, chunk) => n + chunk.byteLength, 0);
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
-}
-
 async function loadDocsCorpus(env: Env): Promise<string> {
-  const stored = await loadR2Text(env, "llms-full.txt", 1000);
+  const stored = await loadR2Text(env, "llms-full.txt");
   if (stored) return stored;
   for (const url of uniqueUrls(env.DOCS_CORPUS_URL, docsCorpusUrl, docsCorpusFallbackUrl)) {
     try {
-      return await loadText(url, 1000, loadTextRetryDelaysMs);
+      return await loadDocsText(url);
     } catch (error) {
       console.warn("docs corpus fetch failed", {
         url,
@@ -268,7 +232,7 @@ async function loadDocsCorpus(env: Env): Promise<string> {
 }
 
 async function loadDocsRecords(env: Env): Promise<DocsRecordSet> {
-  const stored = await loadR2Text(env, "docs-search.json", 1000);
+  const stored = await loadR2Text(env, "docs-search.json");
   if (stored) {
     try {
       return {
@@ -285,10 +249,7 @@ async function loadDocsRecords(env: Env): Promise<DocsRecordSet> {
   for (const indexUrl of uniqueUrls(env.DOCS_INDEX_URL, docsSearchIndexUrl)) {
     try {
       return {
-        records: docsRecordsFromSearchIndex(
-          await loadText(indexUrl, 1000, loadTextRetryDelaysMs),
-          new URL(indexUrl).origin,
-        ),
+        records: docsRecordsFromSearchIndex(await loadDocsText(indexUrl), new URL(indexUrl).origin),
         usesSearchIndex: true,
       };
     } catch (error) {
@@ -344,7 +305,7 @@ async function loadSearchSelection(
   return { matches: [], summaryRecords: [], parsedRecords: 0 };
 }
 
-async function loadR2Text(env: Env, key: string, minLength: number): Promise<string | null> {
+async function loadR2Text(env: Env, key: string): Promise<string | null> {
   if (!env.DOCS_ARTIFACTS) return null;
   try {
     const object = await env.DOCS_ARTIFACTS.get(key);
@@ -354,7 +315,7 @@ async function loadR2Text(env: Env, key: string, minLength: number): Promise<str
       return null;
     }
     const text = await object.text();
-    if (text.startsWith("<!DOCTYPE html>") || text.length < minLength) return null;
+    if (text.startsWith("<!DOCTYPE html>") || text.length < minDocsLength) return null;
     return text;
   } catch (error) {
     console.warn("stored retrieval artifact failed", {
@@ -373,12 +334,8 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function loadJson<T>(url: string): Promise<T> {
-  return JSON.parse(await loadText(url, 2)) as T;
-}
-
 function docsRecordsFromSearchIndex(text: string, origin: string): SearchRecord[] {
-  const parsed = JSON.parse(text) as Partial<DocsSearchIndex>;
+  const parsed = JSON.parse(text) as { entries?: DocsSearchEntry[] };
   if (!Array.isArray(parsed.entries)) throw new Error("Invalid docs search index");
   const records = parsed.entries
     .map((entry) => docsSearchEntryToRecord(entry, origin))
@@ -447,6 +404,7 @@ async function selectJsonlStream(
   const terms = tokenize(query);
   const ranked: Array<{ record: SearchRecord; score: number }> = [];
   const summaryRecords: SearchRecord[] = [];
+  const listPulls = kind === "github" && wantsOpenPullRequestList(query);
   let parsedRecords = 0;
   let buffer = "";
 
@@ -454,12 +412,7 @@ async function selectJsonlStream(
     const record = parseJsonlRecord(line, kind);
     if (!record) return;
     parsedRecords += 1;
-    if (
-      kind === "github" &&
-      wantsOpenPullRequestList(query) &&
-      record.state === "open" &&
-      githubRecordType(record) === "pull request"
-    ) {
+    if (listPulls && record.state === "open" && githubRecordType(record) === "pull request") {
       summaryRecords.push(record);
     }
     const score = recordScore(record, terms);
@@ -481,17 +434,10 @@ async function selectJsonlStream(
       const chunk = value.subarray(0, remainingBytes);
       totalBytes += chunk.byteLength;
       buffer += decoder.decode(chunk, { stream: true });
-      if (value.byteLength > remainingBytes || totalBytes === maxJsonlStreamBytes) {
-        const lines = buffer.split("\n");
-        lines.pop();
-        for (const line of lines) processLine(line);
-        buffer = "";
-        break;
-      }
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) processLine(line);
-      if (buffer.length > 1_048_576) {
+      if (totalBytes === maxJsonlStreamBytes || buffer.length > 1_048_576) {
         buffer = "";
         break;
       }
@@ -555,8 +501,8 @@ function githubToWorkspaceFile(record: SearchRecord): WorkspaceFile {
   const frontmatter = [
     "---",
     `kind: github`,
-    `github_type: ${yamlString(type)}`,
-    record.title ? `title: ${yamlString(record.title)}` : "",
+    `github_type: ${JSON.stringify(type)}`,
+    record.title ? `title: ${JSON.stringify(record.title)}` : "",
     record.number ? `number: ${record.number}` : "",
     record.state ? `state: ${record.state}` : "",
     record.url ? `url: ${record.url}` : "",
@@ -580,9 +526,7 @@ function githubToWorkspaceFile(record: SearchRecord): WorkspaceFile {
 
 function githubSummaryFile(records: SearchRecord[], query: string): WorkspaceFile | undefined {
   if (!wantsOpenPullRequestList(query)) return undefined;
-  const openPullRequests = records
-    .filter((record) => record.state === "open" && githubRecordType(record) === "pull request")
-    .sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
+  const openPullRequests = records.slice().sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
   const displayed = openPullRequests.slice(0, 100);
   const lines = [
     "# Open GitHub pull requests",
@@ -608,7 +552,7 @@ function recordToWorkspaceFile(record: SearchRecord): WorkspaceFile {
   const frontmatter = [
     "---",
     `kind: ${record.kind}`,
-    record.title ? `title: ${yamlString(record.title)}` : "",
+    record.title ? `title: ${JSON.stringify(record.title)}` : "",
     record.number ? `number: ${record.number}` : "",
     record.state ? `state: ${record.state}` : "",
     record.url ? `url: ${record.url}` : "",
@@ -700,7 +644,7 @@ function githubUrlLabel(url?: string): string {
   return url;
 }
 
-function displayPath(file: WorkspaceFile): string {
+export function displayPath(file: WorkspaceFile): string {
   return file.kind === "github" && file.url ? file.url : file.path;
 }
 
@@ -817,27 +761,14 @@ function slugify(value: string): string {
   );
 }
 
-function yamlString(value: string): string {
-  return JSON.stringify(value);
-}
-
 function languageForPath(path: string): string {
   const ext = path.split(".").pop() ?? "";
   return ext === path ? "text" : ext;
 }
 
-interface WorkspaceManifest {
-  baseUrl?: string;
-  files?: Record<string, { url: string; bytes?: number; sha256?: string; kind?: string }>;
-}
-
 interface DocsRecordSet {
   records: SearchRecord[];
   usesSearchIndex: boolean;
-}
-
-interface DocsSearchIndex {
-  entries?: DocsSearchEntry[];
 }
 
 interface DocsSearchEntry {

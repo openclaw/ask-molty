@@ -2,16 +2,7 @@
 
 ![Ask Molty banner](docs/assets/readme-banner.jpg)
 
-Ask Molty is the OpenClaw documentation agent.
-
-It owns:
-
-- the Cloudflare Worker behind `docs-chat.openclaw.ai`
-- the system prompt and tool loop
-- static workspace export for docs, source, and GitHub issues/PRs
-- retrieval artifacts consumed by the Worker
-
-The docs mirror stays focused on publishing documentation. Ask Molty owns the agent runtime.
+Ask Molty answers questions about OpenClaw using documentation, source code, and GitHub discussions. This repository contains the Cloudflare Worker behind `docs-chat.openclaw.ai`, its prompt and tools, and the workspace exporter. [openclaw/docs](https://github.com/openclaw/docs) publishes the docs.
 
 ## Architecture
 
@@ -57,12 +48,17 @@ recover and continue the answer.
 
 ## Local Build
 
+Use Node.js 24.24.0 and npm to run the Worker checks without local repositories or a Gitcrawl database.
+
 ```bash
-npm install
-npm run check
+npm ci
+npm run build
+npm run lint
+npm run format:check
+ASK_MOLTY_SKIP_EXPORT_SMOKE=1 npm run smoke
 ```
 
-The exporter defaults to sibling/local paths:
+For the full `npm run check`, install `sqlite3` and provide a docs mirror, source checkout and Gitcrawl database. The exporter defaults to sibling/local paths:
 
 - docs mirror: `../docs-openclaw`
 - OpenClaw source: `../clawdbot5`
@@ -92,7 +88,7 @@ for the latest Instant model used in ChatGPT.
 
 Docs chat signs in through OpenClaw ID:
 
-- `OPENCLAW_ID_ISSUER` defaults to `https://id.openclaw.ai`.
+- `OPENCLAW_ID_ISSUER` defaults to `https://id.openclaw.ai/api/auth`.
 - Set `OPENCLAW_ID_CLIENT_ID` and the `OPENCLAW_ID_CLIENT_SECRET` Worker secret for the registered confidential client.
 - Register `/ask-molty/auth/oidc-callback` on each supported docs host as a redirect URI. Sessions are scoped to the host where sign-in completes.
 - Both `docs.clawhub.ai` and `docs.openclaw.ai` use the same Worker and OpenClaw ID flow; existing GitHub session cookies remain valid until they expire.

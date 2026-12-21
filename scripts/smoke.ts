@@ -35,6 +35,35 @@ const required = [
   "workspace-manifest.json",
 ];
 
+const docsIndexUrl = "https://example.test/docs-search.json";
+const docsCorpusUrl = "https://example.test/llms-full.txt";
+const sourceIndexUrl = "https://example.test/source-index.jsonl";
+const githubIndexUrl = "https://example.test/github-search.jsonl";
+const retrievalEnv: Env = {
+  OPENAI_API_KEY: "test",
+  DOCS_INDEX_URL: docsIndexUrl,
+  DOCS_CORPUS_URL: docsCorpusUrl,
+  SOURCE_INDEX_URL: sourceIndexUrl,
+  GITHUB_INDEX_URL: githubIndexUrl,
+};
+
+const githubIndex = `${JSON.stringify({
+  path: "/workspace/github/000.md#issue-123",
+  number: 123,
+  state: "open",
+  title: "Settings issue",
+  url: "https://github.com/openclaw/openclaw/issues/123",
+  search: "settings implementation issue ".repeat(80),
+})}\n`;
+const oidcEnv = {
+  OPENAI_API_KEY: "test",
+  ASK_MOLTY_AUTH_SECRET: "test-oidc-secret",
+  OPENCLAW_ID_CLIENT_ID: "molty-client",
+  OPENCLAW_ID_CLIENT_SECRET: "molty-secret",
+  OPENCLAW_ID_ISSUER: "https://id.example.test/api/auth",
+};
+const tokenUrl = `${oidcEnv.OPENCLAW_ID_ISSUER}/oauth2/token`;
+
 smokeAuthRouting();
 await smokeChatAnswers();
 await smokeInvalidToolArguments();
@@ -48,6 +77,7 @@ await smokeArtifactFetchTimeout();
 await smokeMalformedOpenAISse();
 await smokeMalformedGithubBlobPercent();
 await smokeRuntimeRetrieval();
+await smokeOpenPullRequestSummary();
 await smokeRetrievalFetchTimeout();
 await smokeRetrievalBodyCaps();
 
@@ -91,6 +121,24 @@ function chatRequest(secret: string): Request {
     headers: { Origin: "https://docs.openclaw.ai", Cookie: `ask_molty_session=${cookie}` },
     body: JSON.stringify({ message: "fixture" }),
   });
+}
+
+interface ChatBody {
+  model: string;
+  messages: OpenAIMessage[];
+  tools?: unknown[];
+  tool_choice?: string;
+  stream?: boolean;
+}
+
+function withChatFixture(reply: (body: ChatBody) => Response, run: () => Promise<void>) {
+  return withMockNetwork(async (url, init) => {
+    if (url === "https://docs.openclaw.ai/docs-search.json")
+      return Response.json({ entries: [{ url: "/fixture", search: "fixture ".repeat(150) }] });
+    if (url === "https://api.openai.com/v1/chat/completions")
+      return reply(JSON.parse(String(init?.body)));
+    return Response.json({ path: "unrelated", search: "unrelated" });
+  }, run);
 }
 
 async function smokeChatAnswers(): Promise<void> {
@@ -201,19 +249,9 @@ async function smokeChatAnswers(): Promise<void> {
   ];
 
   for (const test of cases) {
-    const requests: Array<{
-      model: string;
-      messages: OpenAIMessage[];
-      tools?: unknown[];
-      tool_choice?: string;
-      stream?: boolean;
-    }> = [];
-    await withMockNetwork(
-      async (url, init) => {
-        if (url === "https://docs.openclaw.ai/docs-search.json")
-          return Response.json({ entries: [{ url: "/fixture", search: "fixture ".repeat(150) }] });
-        if (url !== "https://api.openai.com/v1/chat/completions") return new Response("");
-        const body = JSON.parse(String(init?.body));
+    const requests: ChatBody[] = [];
+    await withChatFixture(
+      (body) => {
         requests.push(body);
         if (test.upstreamStatus)
           return new Response("private upstream detail", { status: test.upstreamStatus });
@@ -248,16 +286,7 @@ async function smokeChatAnswers(): Promise<void> {
           assert.equal(response.headers.get("X-Strategy"), "workspace-tools-rag");
           assert.equal(response.headers.get("X-Workspace-File-Count"), "1");
           assert.ok(response.body, `${test.name}: client-readable response body`);
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let text = "";
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            text += decoder.decode(value, { stream: true });
-          }
-          text += decoder.decode();
-          assert.equal(text, test.expected, test.name);
+          assert.equal(await response.text(), test.expected, test.name);
         }
         assert.equal(
           requests.length,
@@ -298,15 +327,12 @@ async function smokeChatAnswers(): Promise<void> {
 
 async function smokeInvalidToolArguments(): Promise<void> {
   const secret = "synthetic-tool-secret";
+  const commands = ["cat /docs/fixture.md", "head -n 1 /docs/fixture.md", "cat missing"];
   const invalidArguments = ["null", "[]", '"text"', "42", "true", "{broken"];
   const names = ["search_workspace", "read_workspace", "list_workspace", "run_shell"];
   let rounds = 0;
-  await withMockNetwork(
-    async (url, init) => {
-      if (url === "https://docs.openclaw.ai/docs-search.json")
-        return Response.json({ entries: [{ url: "/fixture", search: "fixture ".repeat(150) }] });
-      if (url !== "https://api.openai.com/v1/chat/completions") return new Response("");
-      const body = JSON.parse(String(init?.body));
+  await withChatFixture(
+    (body) => {
       assert.equal(body.stream, undefined);
       rounds += 1;
       if (rounds === 1) {
@@ -316,21 +342,34 @@ async function smokeInvalidToolArguments(): Promise<void> {
               message: {
                 role: "assistant",
                 content: null,
-                tool_calls: names.flatMap((name) =>
-                  invalidArguments.map((args, index) => ({
-                    id: `${name}-${index}`,
+                tool_calls: [
+                  ...names.flatMap((name) =>
+                    invalidArguments.map((args, index) => ({
+                      id: `${name}-${index}`,
+                      type: "function",
+                      function: { name, arguments: args },
+                    })),
+                  ),
+                  ...commands.map((command, index) => ({
+                    id: `shell-${index}`,
                     type: "function",
-                    function: { name, arguments: args },
+                    function: { name: "run_shell", arguments: JSON.stringify({ command }) },
                   })),
-                ),
+                ],
               },
             },
           ],
         });
       }
-      const results = body.messages.filter((message: { role: string }) => message.role === "tool");
-      assert.equal(results.length, names.length * invalidArguments.length);
-      for (const result of results) assert.match(JSON.parse(result.content).error, /arguments/);
+      const results = body.messages
+        .filter((message) => message.role === "tool")
+        .map((message) => JSON.parse(message.content ?? ""));
+      const invalidCount = names.length * invalidArguments.length;
+      assert.equal(results.length, invalidCount + commands.length);
+      for (const result of results.slice(0, invalidCount)) assert.match(result.error, /arguments/);
+      assert.match(results[invalidCount].output, /fixture fixture/);
+      assert.equal(results[invalidCount + 1].output, "---");
+      assert.equal(results[invalidCount + 2].error, "file not mounted: missing");
       return Response.json({
         choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Recovered" } }],
       });
@@ -351,13 +390,11 @@ async function smokeInvalidToolArguments(): Promise<void> {
 }
 
 async function smokeOidcTokenBodyTimeout(): Promise<void> {
-  const secret = "test-oidc-secret";
-  const state = await signedOidcState(secret, "https://docs.openclaw.ai/install");
+  const request = oidcRequest();
   const previousTimeout = oidcTimeouts.requestMs;
   oidcTimeouts.requestMs = 30;
   let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
   let aborted = false;
-  let watchdog: ReturnType<typeof setTimeout> | undefined;
   try {
     await withMockNetwork(
       async (_url, init) =>
@@ -378,25 +415,7 @@ async function smokeOidcTokenBodyTimeout(): Promise<void> {
           }),
         ),
       async () => {
-        const response = await Promise.race([
-          worker.fetch(
-            new Request(
-              `https://docs.openclaw.ai/ask-molty/auth/oidc-callback?code=fixture&state=${state}`,
-            ),
-            {
-              OPENAI_API_KEY: "test",
-              ASK_MOLTY_AUTH_SECRET: secret,
-              OPENCLAW_ID_CLIENT_ID: "fixture",
-              OPENCLAW_ID_CLIENT_SECRET: "fixture",
-            },
-          ),
-          new Promise<Response>((_resolve, reject) => {
-            watchdog = setTimeout(
-              () => reject(new Error("OIDC body watchdog: response still pending")),
-              500,
-            );
-          }),
-        ]);
+        const response = await withinDeadline(worker.fetch(request, oidcEnv), "OIDC body");
         assert.equal(response.status, 504);
         assert.match(await response.text(), /OpenClaw ID verification timed out/);
         assert.equal(response.headers.get("set-cookie"), null);
@@ -404,7 +423,6 @@ async function smokeOidcTokenBodyTimeout(): Promise<void> {
       },
     );
   } finally {
-    clearTimeout(watchdog);
     bodyController?.error(new Error("test cleanup"));
     oidcTimeouts.requestMs = previousTimeout;
   }
@@ -456,13 +474,18 @@ async function smokeJsonlChunkBoundaries(): Promise<void> {
     [unfinished(limit + 1), limit + 1, false],
   ] as const) {
     await withMockNetwork(
-      async (url) =>
-        url === sourceIndexUrl
-          ? new Response(trackedBytes(input, { bytes: 0 }, chunkSize))
-          : new Response("missing", { status: 404 }),
+      async (url) => {
+        if (url === sourceIndexUrl)
+          return new Response(trackedBytes(input, { bytes: 0 }, chunkSize));
+        if (url === docsIndexUrl)
+          return Response.json({
+            entries: [{ url: "/fixture", search: "chunkneedle ".repeat(100) }],
+          });
+        return new Response(githubIndex);
+      },
       async () => {
         const files = await buildWorkspace(
-          { OPENAI_API_KEY: "test", SOURCE_INDEX_URL: sourceIndexUrl },
+          { ...retrievalEnv, SOURCE_INDEX_URL: sourceIndexUrl },
           "chunkneedle",
         );
         assert.equal(
@@ -500,19 +523,8 @@ function smokeAuthRouting(): void {
 }
 
 async function smokeRuntimeRetrieval(): Promise<void> {
-  const docsIndexUrl = "https://example.test/docs-search.json";
-  const docsCorpusUrl = "https://example.test/llms-full.txt";
-  const sourceIndexUrl = "https://example.test/source-index.jsonl";
-  const githubIndexUrl = "https://example.test/github-search.jsonl";
+  const env = retrievalEnv;
   const emptyIndex = " ".repeat(1000);
-  const env: Env = {
-    OPENAI_API_KEY: "test",
-    DOCS_INDEX_URL: docsIndexUrl,
-    DOCS_CORPUS_URL: docsCorpusUrl,
-    SOURCE_INDEX_URL: sourceIndexUrl,
-    GITHUB_INDEX_URL: githubIndexUrl,
-  };
-
   const docsIndex = JSON.stringify({
     version: 1,
     entries: [
@@ -527,14 +539,6 @@ async function smokeRuntimeRetrieval(): Promise<void> {
 
   const sourceIndex = `${JSON.stringify({
     path: "src/settings.ts",
-    search: "settings implementation issue ".repeat(80),
-  })}\n`;
-  const githubIndex = `${JSON.stringify({
-    path: "/workspace/github/000.md#issue-123",
-    number: 123,
-    state: "open",
-    title: "Settings issue",
-    url: "https://github.com/openclaw/openclaw/issues/123",
     search: "settings implementation issue ".repeat(80),
   })}\n`;
   const docsCorpus = [
@@ -639,19 +643,44 @@ async function smokeRuntimeRetrieval(): Promise<void> {
   console.log("runtime retrieval ok: docs outage keeps source and GitHub context");
 }
 
+async function smokeOpenPullRequestSummary(): Promise<void> {
+  const records = [
+    [10, "pull", "open"],
+    [11, "pull", "closed"],
+    [12, "issues", "open"],
+    [13, "pull", "open"],
+  ];
+  const index = records
+    .map(([number, kind, state]) =>
+      JSON.stringify({
+        path: `github/${number}`,
+        search: "open requests",
+        number,
+        state,
+        url: `https://github.com/openclaw/openclaw/${kind}/${number}`,
+      }),
+    )
+    .join("\n");
+  await withMockNetwork(
+    async (url) => {
+      if (url === githubIndexUrl) return new Response(index);
+      if (url === docsIndexUrl)
+        return Response.json({ entries: [{ url: "/guide", search: "guide ".repeat(200) }] });
+      return Response.json({ path: "unrelated", search: "unrelated" });
+    },
+    async () => {
+      const files = await buildWorkspace(retrievalEnv, "list open pull requests");
+      const summary = files.find((file) => file.path === "/workspace/github/open-pull-requests.md");
+      assert.ok(summary);
+      assert.match(summary.content, /Total open pull requests in indexed GitHub data: 2/);
+      assert.deepEqual(summary.content.match(/PR #\d+/g), ["PR #13", "PR #10"]);
+    },
+  );
+}
+
 async function smokeRetrievalFetchTimeout(): Promise<void> {
-  const docsIndexUrl = "https://example.test/docs-search.json";
-  const docsCorpusUrl = "https://example.test/llms-full.txt";
-  const sourceIndexUrl = "https://example.test/source-index.jsonl";
-  const githubIndexUrl = "https://example.test/github-search.jsonl";
+  const env = retrievalEnv;
   const rawUrl = "https://example.test/raw/settings.ts";
-  const env: Env = {
-    OPENAI_API_KEY: "test",
-    DOCS_INDEX_URL: docsIndexUrl,
-    DOCS_CORPUS_URL: docsCorpusUrl,
-    SOURCE_INDEX_URL: sourceIndexUrl,
-    GITHUB_INDEX_URL: githubIndexUrl,
-  };
   const docsIndex = JSON.stringify({
     version: 1,
     entries: [
@@ -668,14 +697,6 @@ async function smokeRetrievalFetchTimeout(): Promise<void> {
     search: "settings implementation issue ".repeat(80),
     rawUrl,
     url: "https://github.com/openclaw/openclaw/blob/main/src/settings.ts",
-  })}\n`;
-  const githubIndex = `${JSON.stringify({
-    path: "/workspace/github/000.md#issue-123",
-    number: 123,
-    state: "open",
-    title: "Settings issue",
-    url: "https://github.com/openclaw/openclaw/issues/123",
-    search: "settings implementation issue ".repeat(80),
   })}\n`;
   const signals = new Map<string, AbortSignal | undefined>();
 
@@ -709,19 +730,10 @@ async function smokeRetrievalFetchTimeout(): Promise<void> {
     await withMockNetwork(
       async (_url, init) => hangUntilAborted(init),
       async () => {
-        const started = Date.now();
-        const files = await Promise.race([
+        const files = await withinDeadline(
           buildWorkspace(env, "settings implementation issue"),
-          new Promise<never>((_, reject) => {
-            setTimeout(
-              () => reject(new Error("retrieval fetch watchdog: request did not abort")),
-              1000,
-            );
-          }),
-        ]);
-        if (Date.now() - started > 500) {
-          throw new Error("retrieval fetch abort took too long");
-        }
+          "retrieval",
+        );
         if (!files.some((file) => file.path === "/workspace/docs/unavailable.md")) {
           throw new Error("retrieval fetch timeout: hung indexes did not fail closed");
         }
@@ -750,20 +762,11 @@ async function smokeRetrievalFetchTimeout(): Promise<void> {
         return new Response("missing", { status: 404 });
       },
       async () => {
-        const started = Date.now();
-        const files = await Promise.race([
+        const files = await withinDeadline(
           buildWorkspace(env, "settings implementation issue"),
-          new Promise<never>((_, reject) => {
-            setTimeout(
-              () => reject(new Error("retrieval rawUrl watchdog: request did not abort")),
-              1000,
-            );
-          }),
-        ]);
-        if (!rawHung) throw new Error("retrieval fetch timeout: source rawUrl was not fetched");
-        if (Date.now() - started > 500) {
-          throw new Error("retrieval rawUrl fetch abort took too long");
-        }
+          "source rawUrl",
+        );
+        assert.ok(rawHung, "source rawUrl was not fetched");
         if (!files.some((file) => file.kind === "source")) {
           throw new Error("retrieval fetch timeout: hung rawUrl blocked source context");
         }
@@ -775,6 +778,20 @@ async function smokeRetrievalFetchTimeout(): Promise<void> {
   console.log(
     "retrieval fetch timeout ok: hung source rawUrl fetch aborts without blocking the mount",
   );
+}
+
+async function withinDeadline<T>(operation: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} did not finish within 500 ms`)), 500);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function hangUntilAborted(init?: RequestInit): Promise<Response> {
@@ -835,58 +852,17 @@ async function smokeOpenAIFetchTimeout(): Promise<void> {
         if (!url.includes("api.openai.com/v1/chat/completions")) {
           return new Response("missing", { status: 404 });
         }
-        return new Promise((_resolve, reject) => {
-          const signal = init?.signal;
-          if (!signal) return;
-          const fail = () => {
-            const error = new Error("The operation was aborted due to timeout");
-            error.name = "TimeoutError";
-            reject(error);
-          };
-          if (signal.aborted) fail();
-          else signal.addEventListener("abort", fail, { once: true });
-        });
+        return hangUntilAborted(init);
       },
       async () => {
-        const started = Date.now();
-        let timedOut = false;
-        try {
-          await Promise.race([
-            openAI(env, messages, true),
-            new Promise((_, reject) => {
-              setTimeout(
-                () => reject(new Error("OpenAI fetch watchdog: request did not abort")),
-                1000,
-              );
-            }),
-          ]);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (message.includes("watchdog")) throw error;
-          timedOut = true;
-        }
-        if (!timedOut) throw new Error("OpenAI tool fetch hung instead of aborting");
-        if (Date.now() - started > 500) {
-          throw new Error("OpenAI tool fetch abort took too long");
-        }
-
-        timedOut = false;
-        try {
-          await Promise.race([
-            streamAnswer(env, messages),
-            new Promise((_, reject) => {
-              setTimeout(
-                () => reject(new Error("OpenAI stream watchdog: request did not abort")),
-                1000,
-              );
-            }),
-          ]);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (message.includes("watchdog")) throw error;
-          timedOut = true;
-        }
-        if (!timedOut) throw new Error("OpenAI stream fetch hung instead of aborting");
+        await assert.rejects(
+          withinDeadline(openAI(env, messages, true), "tool fetch"),
+          /OpenAI request timed out/,
+        );
+        await assert.rejects(
+          withinDeadline(streamAnswer(env, messages), "stream fetch"),
+          /OpenAI request timed out/,
+        );
       },
     );
   } finally {
@@ -916,15 +892,10 @@ async function smokeOpenAIFetchTimeout(): Promise<void> {
         );
       },
       async () => {
-        let idleTimedOut = false;
-        try {
-          await openAI(env, messages, true);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (!message.includes("idle timed out")) throw error;
-          idleTimedOut = true;
-        }
-        if (!idleTimedOut) throw new Error("OpenAI tool response body idle timeout did not fire");
+        await assert.rejects(
+          withinDeadline(openAI(env, messages, true), "tool response"),
+          /idle timed out/,
+        );
       },
     );
     if (!toolBodyCancelled) throw new Error("OpenAI timed-out tool response was not cancelled");
@@ -948,16 +919,10 @@ async function smokeOpenAIFetchTimeout(): Promise<void> {
       },
       async () => {
         const stream = await streamAnswer(env, messages);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        let idleTimedOut = false;
-        try {
-          await stream.pipeTo(new WritableStream());
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (!message.includes("idle timed out")) throw error;
-          idleTimedOut = true;
-        }
-        if (!idleTimedOut) throw new Error("OpenAI stream idle timeout did not fire");
+        await assert.rejects(
+          withinDeadline(stream.pipeTo(new WritableStream()), "stream response"),
+          /idle timed out/,
+        );
       },
     );
 
@@ -988,12 +953,8 @@ async function smokeOpenAIFetchTimeout(): Promise<void> {
         );
       },
       async () => {
-        const started = Date.now();
         const stream = await streamAnswer(env, messages);
-        await stream.pipeTo(new WritableStream());
-        if (Date.now() - started < 60) {
-          throw new Error("healthy stream finished before the delayed chunk");
-        }
+        assert.equal(await withinDeadline(new Response(stream).text(), "healthy stream"), "ab");
       },
     );
   } finally {
@@ -1006,20 +967,8 @@ async function smokeOpenAIFetchTimeout(): Promise<void> {
 }
 
 async function smokeOidcTokenJsonParse(): Promise<void> {
-  const env: Env = {
-    OPENAI_API_KEY: "test",
-    ASK_MOLTY_AUTH_SECRET: "test-oidc-secret",
-    OPENCLAW_ID_CLIENT_ID: "molty-client",
-    OPENCLAW_ID_CLIENT_SECRET: "molty-secret",
-    OPENCLAW_ID_ISSUER: "https://id.example.test/api/auth",
-  };
-  const tokenUrl = `${env.OPENCLAW_ID_ISSUER}/oauth2/token`;
-  const state = await signedOidcState("test-oidc-secret", "https://docs.openclaw.ai/install");
-  const request = () =>
-    new Request(
-      `https://docs.openclaw.ai/ask-molty/auth/oidc-callback?code=test-code&state=${state}`,
-    );
-
+  const env = oidcEnv;
+  const request = oidcRequest();
   const cases: Array<{ label: string; body: string; contentType: string }> = [
     { label: "HTML", body: "<!doctype html><title>OpenClaw ID</title>", contentType: "text/html" },
     { label: "empty", body: "", contentType: "application/json" },
@@ -1039,35 +988,13 @@ async function smokeOidcTokenJsonParse(): Promise<void> {
         });
       },
       async () => {
-        let response: Response;
-        try {
-          response = await worker.fetch(request(), env);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          throw new Error(`OIDC ${tokenCase.label} token body escaped as ${message}`);
-        }
-        if (response.status !== 401) {
-          throw new Error(
-            `OIDC ${tokenCase.label} token body: expected authErrorPage 401, got ${response.status}`,
-          );
-        }
-        const contentType = response.headers.get("content-type") ?? "";
-        if (!contentType.includes("text/html")) {
-          throw new Error(
-            `OIDC ${tokenCase.label} token body: expected HTML authErrorPage, got ${contentType}`,
-          );
-        }
+        const response = await worker.fetch(request, env);
+        assert.equal(response.status, 401, tokenCase.label);
+        assert.match(response.headers.get("content-type") ?? "", /text\/html/, tokenCase.label);
+        assert.equal(response.headers.get("set-cookie"), null, tokenCase.label);
         const body = await response.text();
-        if (!body.includes("OpenClaw ID verification failed")) {
-          throw new Error(
-            `OIDC ${tokenCase.label} token body: authErrorPage missing copy: ${body.slice(0, 200)}`,
-          );
-        }
-        if (!body.includes("<title>Ask Molty verification failed</title>")) {
-          throw new Error(
-            `OIDC ${tokenCase.label} token body: missing authErrorPage title: ${body.slice(0, 200)}`,
-          );
-        }
+        assert.match(body, /OpenClaw ID verification failed/, tokenCase.label);
+        assert.match(body, /<title>Ask Molty verification failed<\/title>/, tokenCase.label);
       },
     );
   }
@@ -1075,18 +1002,8 @@ async function smokeOidcTokenJsonParse(): Promise<void> {
 }
 
 async function smokeOidcTokenFetchTimeout(): Promise<void> {
-  const env: Env = {
-    OPENAI_API_KEY: "test",
-    ASK_MOLTY_AUTH_SECRET: "test-oidc-secret",
-    OPENCLAW_ID_CLIENT_ID: "molty-client",
-    OPENCLAW_ID_CLIENT_SECRET: "molty-secret",
-    OPENCLAW_ID_ISSUER: "https://id.example.test/api/auth",
-  };
-  const tokenUrl = `${env.OPENCLAW_ID_ISSUER}/oauth2/token`;
-  const state = await signedOidcState("test-oidc-secret", "https://docs.openclaw.ai/install");
-  const request = new Request(
-    `https://docs.openclaw.ai/ask-molty/auth/oidc-callback?code=test-code&state=${state}`,
-  );
+  const env = oidcEnv;
+  const request = oidcRequest();
 
   await withMockNetwork(
     async (url) => {
@@ -1138,50 +1055,13 @@ async function smokeOidcTokenFetchTimeout(): Promise<void> {
     await withMockNetwork(
       async (url, init) => {
         if (url !== tokenUrl) return new Response("missing", { status: 404 });
-        return new Promise((_resolve, reject) => {
-          const signal = init?.signal;
-          if (!signal) return;
-          const fail = () => {
-            const error = new Error("The operation was aborted due to timeout");
-            error.name = "TimeoutError";
-            reject(error);
-          };
-          if (signal.aborted) fail();
-          else signal.addEventListener("abort", fail, { once: true });
-        });
+        return hangUntilAborted(init);
       },
       async () => {
-        const started = Date.now();
-        let response: Response;
-        try {
-          response = await Promise.race([
-            worker.fetch(request, env),
-            new Promise<Response>((_, reject) => {
-              setTimeout(
-                () => reject(new Error("OIDC token fetch watchdog: request did not abort")),
-                1000,
-              );
-            }),
-          ]);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (message.includes("watchdog")) throw error;
-          throw new Error(`OIDC token fetch abort escaped as ${message}`);
-        }
-        if (response.status !== 504) {
-          throw new Error(
-            `OIDC hung token fetch: expected authErrorPage 504, got ${response.status}`,
-          );
-        }
-        const body = await response.text();
-        if (!body.includes("OpenClaw ID verification timed out")) {
-          throw new Error(
-            `OIDC hung token fetch: authErrorPage missing timeout copy: ${body.slice(0, 200)}`,
-          );
-        }
-        if (Date.now() - started > 500) {
-          throw new Error("OIDC token fetch abort took too long");
-        }
+        const response = await withinDeadline(worker.fetch(request, env), "OIDC token");
+        assert.equal(response.status, 504);
+        assert.match(await response.text(), /OpenClaw ID verification timed out/);
+        assert.equal(response.headers.get("set-cookie"), null);
       },
     );
   } finally {
@@ -1230,37 +1110,15 @@ async function smokeArtifactFetchTimeout(): Promise<void> {
       },
       async () => {
         for (const method of ["GET", "HEAD"]) {
-          const started = Date.now();
-          let response: Response;
-          let watchdog: ReturnType<typeof setTimeout> | undefined;
-          try {
-            response = await Promise.race([
-              worker.fetch(new Request(request, { method }), env),
-              new Promise<Response>((_, reject) => {
-                watchdog = setTimeout(
-                  () => reject(new Error("artifact fetch watchdog: request did not abort")),
-                  1000,
-                );
-              }),
-            ]);
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (message.includes("watchdog")) throw error;
-            throw new Error(`artifact fetch abort escaped as ${message}`);
-          } finally {
-            clearTimeout(watchdog);
-          }
-          if (response.status !== 504) {
-            throw new Error(`hung artifact fetch: expected 504, got ${response.status}`);
-          }
+          const response = await withinDeadline(
+            worker.fetch(new Request(request, { method }), env),
+            "artifact",
+          );
+          assert.equal(response.status, 504);
           assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
           const body = await response.text();
-          if (method === "HEAD" ? body !== "" : !body.includes("timed out")) {
-            throw new Error(`hung artifact fetch: missing timeout copy: ${body.slice(0, 200)}`);
-          }
-          if (Date.now() - started > 500) {
-            throw new Error("artifact fetch abort took too long");
-          }
+          if (method === "HEAD") assert.equal(body, "");
+          else assert.match(body, /timed out/);
         }
       },
     );
@@ -1308,19 +1166,19 @@ async function smokeArtifactFetchTimeout(): Promise<void> {
   console.log("artifact fetch timeout ok: hung proxy fetch aborts to 504");
 }
 
-async function signedOidcState(secret: string, returnTo: string): Promise<string> {
+function oidcRequest(): Request {
   const encoded = base64UrlEncode(
-    JSON.stringify({ r: returnTo, exp: Math.floor(Date.now() / 1000) + 600 }),
+    JSON.stringify({
+      r: "https://docs.openclaw.ai/install",
+      exp: Math.floor(Date.now() / 1000) + 600,
+    }),
   );
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
+  const signature = createHmac("sha256", oidcEnv.ASK_MOLTY_AUTH_SECRET)
+    .update(encoded)
+    .digest("base64url");
+  return new Request(
+    `https://docs.openclaw.ai/ask-molty/auth/oidc-callback?code=test-code&state=${encoded}.${signature}`,
   );
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(encoded));
-  return `${encoded}.${base64UrlEncodeBytes(new Uint8Array(signature))}`;
 }
 
 function fakeIdToken(email: string): string {
@@ -1328,147 +1186,81 @@ function fakeIdToken(email: string): string {
 }
 
 function base64UrlEncode(value: string): string {
-  return base64UrlEncodeBytes(new TextEncoder().encode(value));
+  return Buffer.from(value).toString("base64url");
 }
 
-function base64UrlEncodeBytes(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function deltaEvent(content: string): string {
+  return JSON.stringify({ choices: [{ delta: { content } }] });
+}
+
+async function assertStreamText(events: string[], expected: string): Promise<void> {
+  await withMockNetwork(
+    async (url) => {
+      assert.equal(url, "https://api.openai.com/v1/chat/completions");
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const event of [...events, "[DONE]"]) {
+            controller.enqueue(encoder.encode(`data: ${event}\n\n`));
+          }
+          controller.close();
+        },
+      });
+      return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+    },
+    async () => {
+      const stream = await streamAnswer({ OPENAI_API_KEY: "test" }, [
+        { role: "user", content: "ping" },
+      ]);
+      assert.equal(await new Response(stream).text(), expected);
+    },
+  );
 }
 
 async function smokeMalformedOpenAISse(): Promise<void> {
-  const env: Env = { OPENAI_API_KEY: "test" };
-  const messages = [{ role: "user" as const, content: "ping" }];
-  const encoder = new TextEncoder();
-
-  await withMockNetwork(
-    async (url) => {
-      if (!url.includes("api.openai.com/v1/chat/completions")) {
-        return new Response("missing", { status: 404 });
-      }
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(
-              encoder.encode('data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n'),
-            );
-            controller.enqueue(encoder.encode("data: {not-valid-json\n\n"));
-            for (const payload of [
-              null,
-              false,
-              42,
-              "not a chunk",
-              { choices: [{ delta: { content: { text: "not text" } } }] },
-            ]) {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-            }
-            controller.enqueue(
-              encoder.encode('data: {"choices":[{"delta":{"content":" world"}}]}\n\n'),
-            );
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            controller.close();
-          },
-        }),
-        { headers: { "Content-Type": "text/event-stream" } },
-      );
-    },
-    async () => {
-      const stream = await streamAnswer(env, messages);
-      let text = "";
-      try {
-        text = await new Response(stream).text();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`OpenAI SSE: malformed JSON aborted the stream: ${message}`);
-      }
-      if (text !== "Hello world") {
-        throw new Error(`OpenAI SSE: expected "Hello world", got ${JSON.stringify(text)}`);
-      }
-    },
+  await assertStreamText(
+    [
+      deltaEvent("Hello"),
+      "{not-valid-json",
+      "null",
+      "false",
+      "42",
+      '"not a chunk"',
+      JSON.stringify({ choices: [{ delta: { content: { text: "not text" } } }] }),
+      deltaEvent(" world"),
+    ],
+    "Hello world",
   );
-  console.log("openai sse ok: malformed JSON and non-text events are skipped");
 }
 
 async function smokeMalformedGithubBlobPercent(): Promise<void> {
-  const env: Env = { OPENAI_API_KEY: "test" };
-  const messages = [{ role: "user" as const, content: "ping" }];
-  const encoder = new TextEncoder();
   const truncated = "https://github.com/openclaw/openclaw/blob/abc1234/src/foo%";
   const invalidHex = "https://github.com/openclaw/openclaw/blob/abc1234/src/%ZZ";
   const invalidUtf8 = "https://github.com/openclaw/openclaw/blob/abc1234/src/%E0%A4#L2-L4";
   const encoded = "https://github.com/openclaw/openclaw/blob/abc1234/src/foo%20bar.ts#L3";
 
-  await withMockNetwork(
-    async (url) => {
-      if (!url.includes("api.openai.com/v1/chat/completions")) {
-        return new Response("missing", { status: 404 });
-      }
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(
-              encoder.encode('data: {"choices":[{"delta":{"content":"Hello "}}]}\n\n'),
-            );
-            controller.enqueue(
-              encoder.encode(
-                `data: ${JSON.stringify({
-                  choices: [
-                    {
-                      delta: {
-                        content: `${truncated} ${invalidHex} ${invalidUtf8} ${encoded} done`,
-                      },
-                    },
-                  ],
-                })}\n\n`,
-              ),
-            );
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            controller.close();
-          },
-        }),
-        { headers: { "Content-Type": "text/event-stream" } },
-      );
-    },
-    async () => {
-      const stream = await streamAnswer(env, messages);
-      let text = "";
-      try {
-        text = await new Response(stream).text();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`github blob compact: malformed percent aborted the stream: ${message}`);
-      }
-      const expected =
-        "Hello [src/foo%](https://github.com/openclaw/openclaw/blob/abc1234/src/foo%) " +
-        "[src/%ZZ](https://github.com/openclaw/openclaw/blob/abc1234/src/%ZZ) " +
-        "[src/%E0%A4:L2-L4](https://github.com/openclaw/openclaw/blob/abc1234/src/%E0%A4#L2-L4) " +
-        "[src/foo bar.ts:L3](https://github.com/openclaw/openclaw/blob/abc1234/src/foo%20bar.ts#L3) done";
-      if (text !== expected) {
-        throw new Error(
-          `github blob compact: expected ${JSON.stringify(expected)}, got ${JSON.stringify(text)}`,
-        );
-      }
-    },
-  );
-  console.log(
-    "github blob compact ok: truncated percent sequences keep the raw path and finish the stream",
+  const expected =
+    "Hello [src/foo%](https://github.com/openclaw/openclaw/blob/abc1234/src/foo%) " +
+    "[src/%ZZ](https://github.com/openclaw/openclaw/blob/abc1234/src/%ZZ) " +
+    "[src/%E0%A4:L2-L4](https://github.com/openclaw/openclaw/blob/abc1234/src/%E0%A4#L2-L4) " +
+    "[src/foo bar.ts:L3](https://github.com/openclaw/openclaw/blob/abc1234/src/foo%20bar.ts#L3) done";
+  await assertStreamText(
+    [deltaEvent("Hello "), deltaEvent(`${truncated} ${invalidHex} ${invalidUtf8} ${encoded} done`)],
+    expected,
   );
 }
 
 async function smokeRetrievalBodyCaps(): Promise<void> {
-  const docsIndexUrl = "https://example.test/docs-search.json";
-  const docsCorpusUrl = "https://example.test/llms-full.txt";
-  const sourceIndexUrl = "https://example.test/source-index.jsonl";
-  const githubIndexUrl = "https://example.test/github-search.jsonl";
-  const rawUrl = "https://example.test/raw/huge.ts";
-  const env: Env = {
-    OPENAI_API_KEY: "test",
-    DOCS_INDEX_URL: docsIndexUrl,
-    DOCS_CORPUS_URL: docsCorpusUrl,
-    SOURCE_INDEX_URL: sourceIndexUrl,
-    GITHUB_INDEX_URL: githubIndexUrl,
+  const env = retrievalEnv;
+  const withDocs = {
+    ...env,
+    DOCS_ARTIFACTS: fakeR2({
+      "docs-search.json": JSON.stringify({
+        entries: [{ url: "/fixture", search: "huge source ".repeat(100) }],
+      }),
+    }),
   };
+  const rawUrl = "https://example.test/raw/huge.ts";
   const sourceIndex = `${JSON.stringify({
     path: "src/huge.ts",
     search: "huge source implementation file ".repeat(80),
@@ -1499,7 +1291,7 @@ async function smokeRetrievalBodyCaps(): Promise<void> {
       return new Response("missing", { status: 404 });
     },
     async () => {
-      await buildWorkspace(env, "huge source implementation");
+      await buildWorkspace(withDocs, "huge source implementation");
     },
   );
   assertCappedRead("source JSONL stream", jsonlPulled.bytes, jsonlTotal, maxJsonlStreamBytes);
@@ -1515,7 +1307,7 @@ async function smokeRetrievalBodyCaps(): Promise<void> {
       return new Response("missing", { status: 404 });
     },
     async () => {
-      const files = await buildWorkspace(env, "huge source implementation");
+      const files = await buildWorkspace(withDocs, "huge source implementation");
       const source = files.find((file) => file.kind === "source");
       if (!source) {
         throw new Error("retrieval body cap: source file was not mounted");
