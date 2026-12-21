@@ -1,5 +1,13 @@
 import { allowedOrigins, normalizeDocsReturnTo } from "./auth";
-import { buildWorkspace, readWorkspace, searchWorkspace, workspaceContext } from "./retrieval";
+import {
+  buildWorkspace,
+  displayPath,
+  githubIndexUrl,
+  isTimeoutError,
+  readWorkspace,
+  searchWorkspace,
+  workspaceContext,
+} from "./retrieval";
 import { systemPrompt } from "./prompt";
 import type {
   Env,
@@ -25,8 +33,7 @@ export const artifactTimeouts = {
 const authCookieName = "ask_molty_session";
 const authCookieMaxAgeSeconds = 60 * 60 * 24 * 7;
 export const artifactUrls: Record<string, string> = {
-  "/ask-molty/github-search.jsonl":
-    "https://github.com/openclaw/ask-molty/releases/download/workspace-latest/github-search.jsonl",
+  "/ask-molty/github-search.jsonl": githubIndexUrl,
 };
 
 export default {
@@ -37,16 +44,15 @@ export default {
     if (pathname in artifactUrls) return serveArtifact(request, artifactUrls[pathname] ?? "");
     if (pathname === "/ask-molty/auth/oidc-callback" && request.method === "GET")
       return oidcCallback(request, env);
-    if (isChatPath(pathname) && ["GET", "HEAD"].includes(request.method))
-      return sessionResponse(request, env);
-    if (pathname === "/ask-molty/api/session" && ["GET", "HEAD"].includes(request.method))
-      return sessionResponse(request, env);
-    if (pathname === "/ask-molty/sign-in" && ["GET", "HEAD"].includes(request.method))
-      return signInPage(request, env);
+    if (request.method === "GET" || request.method === "HEAD") {
+      if (isChatPath(pathname) || pathname === "/ask-molty/api/session")
+        return sessionResponse(request, env);
+      if (pathname === "/ask-molty/sign-in") return signInPage(request, env);
+    }
     if (!isChatPath(pathname) || request.method !== "POST")
       return new Response("Not found", { status: 404 });
     if (!isAllowedChatOrigin(request)) return json(request, { error: "origin not allowed" }, 403);
-    if (!(await hasValidSession(request, env)))
+    if (!(await sessionPayload(request, env)))
       return json(
         request,
         { authenticated: false, error: "OpenClaw ID verification required" },
@@ -99,7 +105,7 @@ async function serveArtifact(request: Request, url: string): Promise<Response> {
       signal: controller.signal,
     });
   } catch (error) {
-    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+    if (isTimeoutError(error)) {
       return new Response(request.method === "HEAD" ? null : "Artifact unavailable: timed out", {
         status: 504,
         headers: { "Access-Control-Allow-Origin": "*" },
@@ -167,7 +173,7 @@ Use workspace tools if you need to search or read exact files before answering.`
 }
 
 function runTool(workspace: WorkspaceFile[], name: string, rawArgs: string): unknown {
-  let args: Record<string, unknown> = {};
+  let args: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(rawArgs);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
@@ -187,7 +193,7 @@ function runTool(workspace: WorkspaceFile[], name: string, rawArgs: string): unk
     const file = readWorkspace(workspace, path);
     if (!file) return { error: `file not mounted: ${path}` };
     return {
-      path: displayToolPath(file),
+      path: displayPath(file),
       kind: file.kind,
       url: file.url,
       content: file.content.slice(0, 12_000),
@@ -198,7 +204,7 @@ function runTool(workspace: WorkspaceFile[], name: string, rawArgs: string): unk
     return {
       files: workspace
         .filter((file) => !prefix || file.path.replace(/^\/+/, "").startsWith(prefix))
-        .map((file) => ({ path: displayToolPath(file), kind: file.kind, url: file.url })),
+        .map((file) => ({ path: displayPath(file), kind: file.kind, url: file.url })),
     };
   }
   if (name === "run_shell") {
@@ -206,10 +212,6 @@ function runTool(workspace: WorkspaceFile[], name: string, rawArgs: string): unk
     return runReadOnlyShell(workspace, command);
   }
   return { error: `unknown tool: ${name}` };
-}
-
-function displayToolPath(file: WorkspaceFile): string {
-  return file.kind === "github" && file.url ? file.url : file.path;
 }
 
 function compactGithubLinks(text: string): string {
@@ -232,7 +234,7 @@ function compactGithubLinks(text: string): string {
     .replace(
       /(^|[\s>])https:\/\/github\.com\/openclaw\/openclaw\/blob\/([0-9a-f]{7,40})\/([^\s)]+)/gi,
       (_match, prefix: string, sha: string, path: string) => {
-        const cleanPath = trimTrailingPunctuation(path);
+        const cleanPath = path.replace(/[.,;!?]+$/, "");
         const suffix = path.slice(cleanPath.length);
         let label = cleanPath;
         try {
@@ -248,20 +250,22 @@ function compactGithubLinks(text: string): string {
     );
 }
 
-function trimTrailingPunctuation(value: string): string {
-  return value.replace(/[.,;!?]+$/, "");
-}
+type ShellResult = { command: string; output: string } | { error: string };
 
-function runReadOnlyShell(
-  workspace: WorkspaceFile[],
-  command: string,
-): { command: string; output: string } | { error: string } {
+function runReadOnlyShell(workspace: WorkspaceFile[], command: string): ShellResult {
   const argv = parseShell(command);
   const executable = argv[0];
   if (!executable) return { error: "command required" };
   if (["rg", "grep"].includes(executable)) return runRg(workspace, command, argv);
-  if (executable === "cat") return runCat(workspace, command, argv);
-  if (executable === "head") return runHead(workspace, command, argv);
+  if (executable === "cat" || executable === "head") {
+    const countFlag = executable === "head" && argv[1] === "-n";
+    const target = argv[countFlag ? 3 : 1] ?? "";
+    const file = readWorkspace(workspace, target);
+    if (!file) return { error: `file not mounted: ${target}` };
+    if (executable === "cat") return { command, output: truncateShell(file.content) };
+    const count = countFlag ? Math.max(1, Math.min(Number(argv[2] ?? 80), 300)) : 80;
+    return { command, output: truncateShell(file.content.split("\n").slice(0, count).join("\n")) };
+  }
   if (executable === "ls" || executable === "find") return runFind(workspace, command, argv);
   return {
     error:
@@ -269,11 +273,7 @@ function runReadOnlyShell(
   };
 }
 
-function runRg(
-  workspace: WorkspaceFile[],
-  command: string,
-  argv: string[],
-): { command: string; output: string } | { error: string } {
+function runRg(workspace: WorkspaceFile[], command: string, argv: string[]): ShellResult {
   const args = argv.slice(1).filter((arg) => !arg.startsWith("-"));
   const query = args[0] ?? "";
   const prefix = normalizeShellPath(args[1] ?? "");
@@ -292,32 +292,6 @@ function runRg(
     }
   }
   return { command, output: lines.length ? truncateShell(lines.join("\n")) : "no matches" };
-}
-
-function runCat(
-  workspace: WorkspaceFile[],
-  command: string,
-  argv: string[],
-): { command: string; output: string } | { error: string } {
-  const file = readWorkspace(workspace, argv[1] ?? "");
-  if (!file) return { error: `file not mounted: ${argv[1] ?? ""}` };
-  return { command, output: truncateShell(file.content) };
-}
-
-function runHead(
-  workspace: WorkspaceFile[],
-  command: string,
-  argv: string[],
-): { command: string; output: string } | { error: string } {
-  let count = 80;
-  let target = argv[1] ?? "";
-  if (argv[1] === "-n") {
-    count = Math.max(1, Math.min(Number(argv[2] ?? 80), 300));
-    target = argv[3] ?? "";
-  }
-  const file = readWorkspace(workspace, target);
-  if (!file) return { error: `file not mounted: ${target}` };
-  return { command, output: truncateShell(file.content.split("\n").slice(0, count).join("\n")) };
 }
 
 function runFind(
@@ -359,10 +333,6 @@ export async function streamAnswer(
   messages: OpenAIMessage[],
 ): Promise<ReadableStream<Uint8Array>> {
   const response = await fetchOpenAI(env, { ...openAIBody(env, messages, false), stream: true });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`OpenAI error ${response.status}: ${text.slice(0, 300)}`);
-  }
   if (!response.body) throw new Error("OpenAI stream missing response body");
   return response.body.pipeThrough(openAITextStream());
 }
@@ -470,7 +440,7 @@ function safeFlushLength(text: string): number {
       return markdownTargetStart;
   }
 
-  const rawUrlStart = text.lastIndexOf("https://github.com/openclaw/openclaw/");
+  const rawUrlStart = text.lastIndexOf(prefix);
   if (rawUrlStart >= 0 && !/[\s)]/.test(text.slice(rawUrlStart))) return rawUrlStart;
 
   for (let length = Math.min(prefix.length - 1, text.length); length > 0; length -= 1)
@@ -485,37 +455,40 @@ export async function openAI(
   withTools: boolean,
 ): Promise<OpenAIChatResponse> {
   const response = await fetchOpenAI(env, openAIBody(env, messages, withTools));
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`OpenAI error ${response.status}: ${text.slice(0, 300)}`);
-  }
   return response.json<OpenAIChatResponse>();
 }
 
 async function fetchOpenAI(env: Env, body: Record<string, unknown>): Promise<Response> {
   const controller = new AbortController();
   const headerTimer = setTimeout(() => controller.abort(), openAITimeouts.headerMs);
+  let response: Response;
   try {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    response = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
-      headers: openAIHeaders(env),
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+      },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    clearTimeout(headerTimer);
-    if (!response.body) return response;
-    return new Response(withBodyIdleTimeout(response.body, openAITimeouts.bodyIdleMs), {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
   } catch (error) {
-    clearTimeout(headerTimer);
-    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
-      throw new Error("OpenAI request timed out");
-    }
+    if (isTimeoutError(error)) throw new Error("OpenAI request timed out");
     throw error;
+  } finally {
+    clearTimeout(headerTimer);
   }
+  if (response.body) {
+    response = new Response(
+      withBodyIdleTimeout(response.body, openAITimeouts.bodyIdleMs),
+      response,
+    );
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`OpenAI error ${response.status}: ${text.slice(0, 300)}`);
+  }
+  return response;
 }
 
 function openAIBody(
@@ -597,13 +570,6 @@ function openAIBody(
   return body;
 }
 
-function openAIHeaders(env: Env): HeadersInit {
-  return {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-  };
-}
-
 function corsHeaders(request: Request): Headers {
   const headers = new Headers();
   const origin = request.headers.get("Origin") ?? "";
@@ -635,10 +601,6 @@ type SessionPayload = {
   sub: string;
   exp: number;
 };
-
-async function hasValidSession(request: Request, env: Env) {
-  return Boolean(await sessionPayload(request, env));
-}
 
 async function sessionPayload(request: Request, env: Env): Promise<SessionPayload | null> {
   const cookie = parseCookies(request.headers.get("Cookie")).get(authCookieName);
@@ -773,7 +735,9 @@ async function sessionResponse(request: Request, env: Env): Promise<Response> {
 }
 
 async function signInPage(request: Request, env: Env): Promise<Response> {
-  const returnTo = safeDocsReturnTo(request) ?? "https://docs.clawhub.ai";
+  const returnTo =
+    normalizeDocsReturnTo(new URL(request.url).searchParams.get("return_to")) ??
+    "https://docs.clawhub.ai";
   if (!env.OPENCLAW_ID_CLIENT_ID) return authErrorPage("Sign-in is not configured.", 500);
   const statePayload = base64UrlEncode(
     JSON.stringify({ r: returnTo, exp: Math.floor(Date.now() / 1000) + 600 }),
@@ -846,10 +810,7 @@ async function oidcCallback(request: Request, env: Env): Promise<Response> {
       return authErrorPage("OpenClaw ID verification failed.", 401);
     }
   } catch (error) {
-    if (
-      controller.signal.aborted ||
-      (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))
-    ) {
+    if (controller.signal.aborted || isTimeoutError(error)) {
       return authErrorPage("OpenClaw ID verification timed out. Please try again.", 504);
     }
     return authErrorPage(
@@ -907,10 +868,4 @@ function authErrorPage(message: string, status: number): Response {
       },
     },
   );
-}
-
-function safeDocsReturnTo(request: Request): string | null {
-  const url = new URL(request.url);
-  const value = url.searchParams.get("return_to");
-  return normalizeDocsReturnTo(value);
 }

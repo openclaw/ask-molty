@@ -5,7 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-type SearchKind = "docs" | "github" | "source";
+import type { SearchRecord as IndexRecord } from "../src/types";
+
+type SearchRecord = IndexRecord & { workspacePath: string };
+
 interface Thread {
   id: number;
   number: number;
@@ -66,21 +69,6 @@ interface Manifest {
   };
 }
 
-interface SearchRecord {
-  commit?: string;
-  files?: string[];
-  kind: SearchKind;
-  labels?: string[];
-  number?: number;
-  path: string;
-  rawUrl?: string;
-  search: string;
-  state?: string;
-  title?: string;
-  url?: string;
-  workspacePath: string;
-}
-
 const cwd = process.cwd();
 const outDir = path.resolve(process.env.ASK_MOLTY_OUT_DIR ?? path.join(cwd, "dist", "ask-molty"));
 const docsRepo = path.resolve(
@@ -132,7 +120,7 @@ const githubRecords = exportGithub();
 writeJsonl("docs-search.jsonl", docsRecords);
 writeJsonl("source-search.jsonl", sourceRecords);
 writeJsonl("github-search.jsonl", githubRecords);
-writeJson("workspace-manifest.json", manifest);
+writeFile("workspace-manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
 
 console.log(`docs records: ${docsRecords.length}`);
 console.log(`source records: ${sourceRecords.length}`);
@@ -142,12 +130,11 @@ console.log(sizeSummary());
 
 function exportDocs(): SearchRecord[] {
   const docsDir = path.join(docsRepo, "docs");
-  if (!fs.existsSync(docsDir)) return [];
   const records: SearchRecord[] = [];
   for (const file of walk(docsDir)) {
     const rel = path.relative(docsDir, file).replaceAll(path.sep, "/");
-    if (!/\.(md|mdx)$/.test(rel) || rel.includes("/.i18n/") || isLocaleDoc(rel)) continue;
-    if (rel === "docs.json" || rel.endsWith("/AGENTS.md")) continue;
+    if (!/\.(md|mdx)$/.test(rel) || isLocaleDoc(rel)) continue;
+    if (rel.endsWith("/AGENTS.md")) continue;
     const raw = fs.readFileSync(file, "utf8");
     const body = stripFrontmatter(raw);
     const title = firstHeading(body) ?? titleize(path.basename(rel, path.extname(rel)));
@@ -366,10 +353,8 @@ ${commits.map((commit) => `- [${String(commit.sha).slice(0, 12)}](${commit.url})
   );
 }
 
-function writeWorkspaceFile(rel: string, content: string, kind: string): void {
-  const file = path.join(outDir, rel);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, content, "utf8");
+function writeWorkspaceFile(rel: string, content: string, kind: SearchRecord["kind"]): void {
+  writeFile(rel, content);
   const bytes = Buffer.byteLength(content);
   manifest.files[rel] = {
     kind,
@@ -382,10 +367,6 @@ function writeWorkspaceFile(rel: string, content: string, kind: string): void {
 function writeJsonl(rel: string, records: SearchRecord[]): void {
   const content = `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
   writeFile(rel, content);
-}
-
-function writeJson(rel: string, value: unknown): void {
-  writeFile(rel, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function writeFile(rel: string, content: string): void {
@@ -431,7 +412,7 @@ function shouldIncludeSource(rel: string): boolean {
 
 function sourceSearch(rel: string, raw: string): string {
   const lines = raw.replace(/\r\n/g, "\n").split("\n");
-  const chosen: string[] = [];
+  let chosen = "";
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]?.trim() ?? "";
     if (!line) continue;
@@ -441,11 +422,11 @@ function sourceSearch(rel: string, raw: string): string {
         line,
       )
     ) {
-      chosen.push(`${i + 1}: ${line}`);
+      chosen += `${chosen ? "\n" : ""}${i + 1}: ${line}`;
     }
-    if (chosen.join("\n").length >= maxSearchChars) break;
+    if (chosen.length >= maxSearchChars) break;
   }
-  return compactSearch(`File: ${rel}\n${chosen.join("\n")}`);
+  return compactSearch(`File: ${rel}\n${chosen}`);
 }
 
 function compactSearch(value: string): string {
@@ -486,7 +467,7 @@ function titleize(value: string): string {
 function isLocaleDoc(rel: string): boolean {
   const first = rel.split("/")[0] ?? "";
   return (
-    /^(zh-CN|zh-TW|ja-JP|pt-BR|[a-z]{2,3})$/.test(first ?? "") &&
+    /^(zh-CN|zh-TW|ja-JP|pt-BR|[a-z]{2,3})$/.test(first) &&
     fs.existsSync(path.join(docsRepo, "docs", first, ".i18n", "README.md"))
   );
 }
