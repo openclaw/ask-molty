@@ -6,7 +6,43 @@ import os from "node:os";
 import path from "node:path";
 
 type SearchKind = "docs" | "github" | "source";
-type SqlRow = Record<string, any>;
+interface Thread {
+  id: number;
+  number: number;
+  kind: string;
+  state: string;
+  title: string;
+  body: string;
+  author: string | null;
+  url: string;
+  labelsJson: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  closedAt: string | null;
+  mergedAt: string | null;
+}
+
+interface ThreadComment {
+  threadId: number;
+  type: string | null;
+  author: string | null;
+  body: string | null;
+}
+
+interface PullFile {
+  threadId: number;
+  path: string;
+  status: string | null;
+  additions: number | null;
+  deletions: number | null;
+}
+
+interface PullCommit {
+  threadId: number;
+  sha: string;
+  message: string | null;
+  url: string | null;
+}
 
 interface ManifestFile {
   bytes: number;
@@ -185,50 +221,44 @@ function exportGithub(): SearchRecord[] {
   const threadBodyExpr = threadColumns.has("body")
     ? "coalesce(t.body_excerpt, t.body, '')"
     : "coalesce(t.body_excerpt, '')";
-  const threadBodyLengthExpr = threadColumns.has("body")
-    ? "coalesce(t.body_length, length(coalesce(t.body, '')))"
-    : "coalesce(t.body_length, length(coalesce(t.body_excerpt, '')))";
-  const rows = sqlite<SqlRow>(`
-select t.id, t.number, t.kind, t.state, t.title,
-  ${threadBodyExpr} as body,
-  ${threadBodyLengthExpr} as bodyLength,
-  t.author_login as author, t.html_url as url, t.labels_json as labelsJson,
-  t.assignees_json as assigneesJson, t.is_draft as isDraft,
-  t.created_at_gh as createdAt, t.updated_at_gh as updatedAt,
-  t.closed_at_gh as closedAt, t.merged_at_gh as mergedAt
+  const repositoryThreads = `
 from threads t
 join repositories r on r.id = t.repo_id
-where r.full_name = ${sql(githubRepo)}
+where r.full_name = ${sql(githubRepo)}`;
+  const rows = sqlite<Thread>(`
+select t.id, t.number, t.kind, t.state, t.title, ${threadBodyExpr} as body,
+  t.author_login as author, t.html_url as url, t.labels_json as labelsJson,
+  t.created_at_gh as createdAt, t.updated_at_gh as updatedAt,
+  t.closed_at_gh as closedAt, t.merged_at_gh as mergedAt
+${repositoryThreads}
 order by t.number asc
 `);
-  const ids = rows.map((row: SqlRow) => row.id);
-  const comments = groupBy(
-    sqlite<SqlRow>(`
-select thread_id as threadId, comment_type as type, author_login as author,
-  substr(body, 1, 700) as body, created_at_gh as createdAt, updated_at_gh as updatedAt
+  if (!rows.length) return [];
+
+  const threadFilter = `where thread_id in (select t.id ${repositoryThreads})`;
+  const comments = byThread(
+    sqlite<ThreadComment>(`
+select thread_id as threadId, comment_type as type, author_login as author, substr(body, 1, 700) as body
 from comments
-where thread_id in (${ids.join(",") || "null"})
+${threadFilter}
 order by coalesce(updated_at_gh, created_at_gh) desc
 `),
-    "threadId",
   );
-  const files = groupBy(
-    sqlite<SqlRow>(`
+  const files = byThread(
+    sqlite<PullFile>(`
 select thread_id as threadId, path, status, additions, deletions
 from pull_request_files
-where thread_id in (${ids.join(",") || "null"})
+${threadFilter}
 order by changes desc, path asc
 `),
-    "threadId",
   );
-  const commits = groupBy(
-    sqlite<SqlRow>(`
-select thread_id as threadId, sha, substr(message, 1, 220) as message, html_url as url, committed_at as committedAt
+  const commits = byThread(
+    sqlite<PullCommit>(`
+select thread_id as threadId, sha, substr(message, 1, 220) as message, html_url as url
 from pull_request_commits
-where thread_id in (${ids.join(",") || "null"})
+${threadFilter}
 order by committed_at desc
 `),
-    "threadId",
   );
 
   const records: SearchRecord[] = [];
@@ -240,7 +270,7 @@ order by committed_at desc
     const threadFiles = (files.get(row.id) ?? []).slice(0, 80);
     const threadCommits = (commits.get(row.id) ?? []).slice(0, 30);
     const md = githubMarkdown(row, labels, threadComments, threadFiles, threadCommits);
-    const shard = String(Math.floor(Number(row.number) / 1000)).padStart(3, "0");
+    const shard = String(Math.floor(row.number / 1000)).padStart(3, "0");
     const workspacePath = `workspace/github/${shard}.md`;
     const shardEntries = shards.get(shard) ?? [];
     shardEntries.push(md);
@@ -249,12 +279,12 @@ order by committed_at desc
       kind: "github",
       path: `/${workspacePath}#${kindName}-${row.number}`,
       workspacePath: `/${workspacePath}`,
-      number: Number(row.number),
+      number: row.number,
       state: row.state,
       title: row.title,
       url: row.url,
       labels,
-      files: threadFiles.slice(0, 12).map((file: SqlRow) => String(file.path ?? "")),
+      files: threadFiles.slice(0, 12).map((file) => String(file.path ?? "")),
       search: compactSearch(
         [
           row.title,
@@ -262,15 +292,15 @@ order by committed_at desc
           labels.join(" "),
           threadComments
             .slice(0, 4)
-            .map((comment: SqlRow) => `${comment.author}: ${comment.body}`)
+            .map((comment) => `${comment.author}: ${comment.body}`)
             .join("\n"),
           threadFiles
             .slice(0, 12)
-            .map((file: SqlRow) => file.path)
+            .map((file) => file.path)
             .join(" "),
           threadCommits
             .slice(0, 5)
-            .map((commit: SqlRow) => `${commit.sha} ${commit.message}`)
+            .map((commit) => `${commit.sha} ${commit.message}`)
             .join("\n"),
         ]
           .filter(Boolean)
@@ -289,11 +319,11 @@ order by committed_at desc
 }
 
 function githubMarkdown(
-  row: SqlRow,
+  row: Thread,
   labels: string[],
-  comments: SqlRow[],
-  files: SqlRow[],
-  commits: SqlRow[],
+  comments: ThreadComment[],
+  files: PullFile[],
+  commits: PullCommit[],
 ): string {
   const kindName = row.kind === "pull_request" ? "PR" : "Issue";
   return (
@@ -517,16 +547,17 @@ function parseJsonArray(value: unknown): unknown[] {
   }
 }
 
-function groupBy<T extends Record<string, unknown>>(rows: T[], key: keyof T): Map<unknown, T[]> {
-  const map = new Map<unknown, T[]>();
+function byThread<T extends { threadId: number }>(rows: T[]): Map<number, T[]> {
+  const grouped = new Map<number, T[]>();
   for (const row of rows) {
-    if (!map.has(row[key])) map.set(row[key], []);
-    map.get(row[key])?.push(row);
+    const group = grouped.get(row.threadId);
+    if (group) group.push(row);
+    else grouped.set(row.threadId, [row]);
   }
-  return map;
+  return grouped;
 }
 
-function sqlite<T extends SqlRow = SqlRow>(sqlText: string): T[] {
+function sqlite<T>(sqlText: string): T[] {
   const out = execFileSync("sqlite3", ["-json", gitcrawlDb, sqlText], {
     encoding: "utf8",
     maxBuffer: 512 * 1024 * 1024,
