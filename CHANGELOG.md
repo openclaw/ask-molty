@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix workspace exports that failed with `E2BIG` when Gitcrawl contained too many thread IDs for a single SQLite command-line argument.
+
 ## 0.2.1 - 2026-12-05
 
 **Highlights:** Avoid duplicate answer generation, improve retrieval and sign-in recovery, and reject compromised certificate keys.

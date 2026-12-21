@@ -77,7 +77,7 @@ ASK_MOLTY_GITCRAWL_DB=~/.config/gitcrawl/stores/gitcrawl-store/data/openclaw__op
 npm run export
 ```
 
-The generated workspace can be large because GitHub threads are sharded into markdown files. The Worker never downloads all of it per request; it loads small JSONL indexes, selects candidates, and only mounts the best matching docs/source/GitHub files.
+The exporter filters Gitcrawl threads and related comments, files, and commits by repository inside SQLite. Large exports no longer need to pass every thread ID on the command line. The Worker reads the JSONL indexes and mounts only the best matches.
 
 The public `/ask-molty/github-search.jsonl` proxy gives uncached upstream requests
 60 seconds to return headers. A header timeout returns HTTP 504 with public CORS

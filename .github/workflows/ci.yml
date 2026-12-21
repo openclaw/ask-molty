@@ -111,6 +111,16 @@ jobs:
             values (10, 1, 42, 'issue', 'open', 'Fixture docs agent issue', 'Fixture body for Ask Molty GitHub search.', 42, 'molty', 'https://github.com/openclaw/openclaw/issues/42', '["docs"]', '2026-05-06T00:00:00Z', '2026-05-06T00:00:00Z');
           insert into comments (thread_id, comment_type, author_login, body, created_at_gh, updated_at_gh)
             values (10, 'issue_comment', 'val', 'Prefer docs links first.', '2026-05-06T00:00:00Z', '2026-05-06T00:00:00Z');
+          -- Listing these IDs in one sqlite3 argument would exceed Linux's 128 KiB limit.
+          with recursive ids(n) as (values(1) union all select n + 1 from ids where n < 9000)
+          insert into threads(id, repo_id, number, kind, state, title, html_url)
+            select 1000000000000000 + n, 1, 100 + n, 'pull_request', 'open', 'Sample PR',
+              'https://github.com/openclaw/openclaw/pull/' || (100 + n) from ids;
+          insert into pull_request_files(thread_id, path) values (1000000000009000, 'last.ts');
+          insert into pull_request_commits(thread_id, sha, message) values (1000000000009000, 'abc1234', 'last commit');
+          insert into repositories values (2, 'example/other');
+          insert into threads (id, repo_id, number, kind, state, title)
+            values (11, 2, 42, 'issue', 'open', 'Unrelated thread');
           SQL
 
       - name: Typecheck
@@ -129,6 +139,19 @@ jobs:
           ASK_MOLTY_GITCRAWL_DB: dist/gitcrawl-fixture.db
           ASK_MOLTY_OUT_DIR: dist/test
           ASK_MOLTY_SOURCE_REPO: clawdbot5
+
+      - name: Verify Gitcrawl export at scale
+        run: |
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          const records = fs.readFileSync("dist/test/github-search.jsonl", "utf8").trim().split("\n").map(line => JSON.parse(line));
+          assert.equal(records.length, 9001);
+          assert.match(records[0].search, /Prefer docs links first/);
+          assert.equal(records.at(-1).number, 9100);
+          assert.deepEqual(records.at(-1).files, ["last.ts"]);
+          assert.match(records.at(-1).search, /abc1234 last commit/);
+          JS
 
       - name: Smoke test
         run: npm run smoke
