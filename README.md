@@ -58,6 +58,10 @@ npm run format:check
 ASK_MOLTY_SKIP_EXPORT_SMOKE=1 npm run smoke
 ```
 
+Use npm 11.19.1 or later when refreshing `package-lock.json`. New registry
+resolutions must be at least seven days old. Verify a refreshed lockfile with
+`npm ci`.
+
 For the full `npm run check`, install `sqlite3` and provide a docs mirror, source checkout and Gitcrawl database. The exporter defaults to sibling/local paths:
 
 - docs mirror: `../docs-openclaw`
