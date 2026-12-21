@@ -38,7 +38,7 @@ in `openclaw/openclaw:docs/**`.
 
 ## Commands
 
-- Install: `npm install`.
+- Install committed dependencies: `npm ci`.
 - Check: `npm run check`.
 - Export real workspace: `npm run export`.
 - Deploy Worker: `npm run deploy`.

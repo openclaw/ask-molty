@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Require a seven-day release age for new npm dependency resolutions.
+
 - Fix workspace exports that failed with `E2BIG` when Gitcrawl contained too many thread IDs for a single SQLite command-line argument.
 
 ## 0.2.1 - 2026-12-05
