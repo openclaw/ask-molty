@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.3 - 2026-12-22
+
+**Highlights:** Fix data loss in v0.2.0, v0.2.1, and v0.2.2. An empty `ASK_MOLTY_OUT_DIR` deleted the current working directory, and `--help` started an export (#50).
+
+Upgrade before running the exporter. Unset `ASK_MOLTY_OUT_DIR` to use the default output directory or point it at a dedicated export directory.
+
 - Reject blank export settings and unsafe output locations before replacing a workspace. Export and smoke help now exit without running the command.
 - Reject blank workspace filters and file arguments, and return usage for all six read-only shell commands with `--help`.
 - Use the stable TypeScript 7 compiler for Worker and script checks.
