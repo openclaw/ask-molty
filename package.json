@@ -14,15 +14,15 @@
     "format:check": "oxfmt --check src scripts .github package.json package-lock.json tsconfig.base.json tsconfig.worker.json tsconfig.scripts.json .oxlintrc.json .oxfmtrc.json wrangler.toml README.md",
     "lint": "oxlint src scripts",
     "smoke": "tsx scripts/smoke.ts",
-    "typecheck": "tsgo -p tsconfig.worker.json --noEmit && tsgo -p tsconfig.scripts.json --noEmit"
+    "typecheck": "tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.scripts.json --noEmit"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261217.1",
     "@types/node": "^26.6.12",
-    "@typescript/native-preview": "^7.0.0-dev.20260707.2",
     "oxfmt": "^0.83.0",
     "oxlint": "^1.98.0",
     "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
     "wrangler": "^4.176.0"
   },
   "overrides": {

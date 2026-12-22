@@ -69,35 +69,132 @@ interface Manifest {
   };
 }
 
+const args = process.argv.slice(2);
+if (args.includes("--help") || args.includes("-h")) {
+  console.log(`Usage: npm run export [-- --help | --version]
+Configure paths with ASK_MOLTY_DOCS_REPO, ASK_MOLTY_SOURCE_REPO, ASK_MOLTY_GITCRAWL_STORE,
+ASK_MOLTY_GITCRAWL_DB and ASK_MOLTY_OUT_DIR (default dist/ask-molty).
+Optional settings: ASK_MOLTY_DOCS_ORIGIN, ASK_MOLTY_SOURCE_REPO_URL,
+ASK_MOLTY_GITHUB_REPO and ASK_MOLTY_MAX_SOURCE_BYTES. Omit unused settings.`);
+  process.exit(0);
+}
+if (args.length === 1 && args[0] === "--version") {
+  console.log(
+    JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "../package.json"), "utf8")).version,
+  );
+  process.exit(0);
+}
+if (args.length) throw new Error("Unexpected export arguments. Run npm run export -- --help.");
+
+function setting(name: string, fallback: string): string {
+  const value = process.env[name] ?? fallback;
+  if (!value.trim()) throw new Error(`${name} must not be blank. Unset it to use the default.`);
+  return value;
+}
+
 const cwd = process.cwd();
-const outDir = path.resolve(process.env.ASK_MOLTY_OUT_DIR ?? path.join(cwd, "dist", "ask-molty"));
-const docsRepo = path.resolve(
-  process.env.ASK_MOLTY_DOCS_REPO ?? path.join(cwd, "..", "docs-openclaw"),
-);
-const sourceRepo = path.resolve(
-  process.env.ASK_MOLTY_SOURCE_REPO ?? path.join(cwd, "..", "clawdbot5"),
-);
+const outDir = path.resolve(setting("ASK_MOLTY_OUT_DIR", "dist/ask-molty"));
+const docsRepo = path.resolve(setting("ASK_MOLTY_DOCS_REPO", "../docs-openclaw"));
+const sourceRepo = path.resolve(setting("ASK_MOLTY_SOURCE_REPO", "../clawdbot5"));
 const gitcrawlStore = path.resolve(
-  process.env.ASK_MOLTY_GITCRAWL_STORE ??
+  setting(
+    "ASK_MOLTY_GITCRAWL_STORE",
     path.join(os.homedir(), ".config", "gitcrawl", "stores", "gitcrawl-store"),
+  ),
 );
 const gitcrawlDb = path.resolve(
-  process.env.ASK_MOLTY_GITCRAWL_DB ??
-    path.join(gitcrawlStore, "data", "openclaw__openclaw.sync.db"),
+  setting("ASK_MOLTY_GITCRAWL_DB", path.join(gitcrawlStore, "data", "openclaw__openclaw.sync.db")),
 );
-const docsOrigin = (process.env.ASK_MOLTY_DOCS_ORIGIN ?? "https://docs.openclaw.ai").replace(
-  /\/$/,
-  "",
-);
-const sourceRepoUrl = (
-  process.env.ASK_MOLTY_SOURCE_REPO_URL ?? "https://github.com/openclaw/openclaw"
+const docsOrigin = setting("ASK_MOLTY_DOCS_ORIGIN", "https://docs.openclaw.ai").replace(/\/$/, "");
+const sourceRepoUrl = setting(
+  "ASK_MOLTY_SOURCE_REPO_URL",
+  "https://github.com/openclaw/openclaw",
 ).replace(/\/$/, "");
-const githubRepo = process.env.ASK_MOLTY_GITHUB_REPO ?? "openclaw/openclaw";
-const maxSourceBytes = Number(process.env.ASK_MOLTY_MAX_SOURCE_BYTES ?? 180_000);
+const githubRepo = setting("ASK_MOLTY_GITHUB_REPO", "openclaw/openclaw");
+const maxSourceBytes = Number(setting("ASK_MOLTY_MAX_SOURCE_BYTES", "180000"));
+if (!Number.isSafeInteger(maxSourceBytes) || maxSourceBytes < 0)
+  throw new Error("ASK_MOLTY_MAX_SOURCE_BYTES must be a nonnegative integer.");
 const maxSearchChars = 900;
 
-fs.rmSync(outDir, { recursive: true, force: true });
+const docsDir = path.join(docsRepo, "docs");
+const inputs = [cwd, docsRepo, docsDir, sourceRepo, gitcrawlStore, gitcrawlDb];
+if (
+  inputs.some((input) => input === outDir || input.startsWith(outDir + path.sep)) ||
+  path.dirname(outDir) === outDir
+) {
+  throw new Error(
+    "ASK_MOLTY_OUT_DIR must be a dedicated output directory outside the input roots and their ancestors.",
+  );
+}
 fs.mkdirSync(outDir, { recursive: true });
+if (!fs.lstatSync(outDir).isDirectory())
+  throw new Error("ASK_MOLTY_OUT_DIR must be a directory, not a symbolic link.");
+const outputPath = fs.realpathSync.native(outDir);
+for (const input of inputs) {
+  if (!fs.existsSync(input)) continue;
+  const resolved = fs.realpathSync.native(input);
+  if (resolved === outputPath || resolved.startsWith(outputPath + path.sep))
+    throw new Error("ASK_MOLTY_OUT_DIR resolves to an input directory or its ancestor.");
+}
+function verifyOutput(directory: string, verifyContents: boolean) {
+  const previous = fs.readdirSync(directory);
+  if (!previous.length) return;
+  const invalid = new Error(
+    "ASK_MOLTY_OUT_DIR must be empty or contain only an earlier Ask Molty export.",
+  );
+  const artifacts = [
+    "workspace-manifest.json",
+    "docs-search.jsonl",
+    "source-search.jsonl",
+    "github-search.jsonl",
+  ];
+  if (
+    !artifacts.every(
+      (name) => previous.includes(name) && fs.lstatSync(path.join(directory, name)).isFile(),
+    ) ||
+    previous.some((name) => !artifacts.includes(name) && name !== "workspace")
+  )
+    throw invalid;
+
+  const old: Manifest = JSON.parse(
+    fs.readFileSync(path.join(directory, "workspace-manifest.json"), "utf8"),
+  );
+  if (
+    !old ||
+    typeof old.docsOrigin !== "string" ||
+    old.baseUrl !== `${old.docsOrigin}/ask-molty/` ||
+    typeof old.source?.repository !== "string" ||
+    typeof old.gitcrawl?.db !== "string" ||
+    !old.files ||
+    typeof old.files !== "object" ||
+    Array.isArray(old.files)
+  )
+    throw invalid;
+  const files = new Set(Object.keys(old.files));
+  if (previous.includes("workspace")) {
+    const workspace = path.join(directory, "workspace");
+    if (!fs.lstatSync(workspace).isDirectory()) throw invalid;
+    for (const entry of fs.readdirSync(workspace, { recursive: true, withFileTypes: true })) {
+      const file = path
+        .relative(directory, path.join(entry.parentPath, entry.name))
+        .replaceAll(path.sep, "/");
+      if (entry.isDirectory() && /^workspace\/(docs|source|github)$/.test(file)) continue;
+      if (!entry.isFile() || !files.delete(file)) throw invalid;
+      if (verifyContents) {
+        const expected = old.files[file];
+        const content = fs.readFileSync(path.join(directory, file));
+        if (
+          expected?.bytes !== content.length ||
+          expected.sha256 !== createHash("sha256").update(content).digest("hex")
+        )
+          throw new Error("ASK_MOLTY_OUT_DIR contains a modified workspace file: " + file);
+      }
+    }
+  }
+  if (files.size) throw invalid;
+}
+
+verifyOutput(outDir, false);
 
 const manifest: Manifest = {
   generatedAt: new Date().toISOString(),
@@ -114,22 +211,38 @@ const manifest: Manifest = {
   files: {},
 };
 
-const docsRecords = exportDocs();
-const sourceRecords = exportSource();
-const githubRecords = exportGithub();
-writeJsonl("docs-search.jsonl", docsRecords);
-writeJsonl("source-search.jsonl", sourceRecords);
-writeJsonl("github-search.jsonl", githubRecords);
-writeFile("workspace-manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
+const temporary = fs.mkdtempSync(path.join(path.dirname(outDir), ".ask-molty-"));
+const staging = path.join(temporary, "next");
+const backup = path.join(temporary, "previous");
+try {
+  const docsRecords = exportDocs();
+  const sourceRecords = exportSource();
+  const githubRecords = exportGithub();
+  writeJsonl("docs-search.jsonl", docsRecords);
+  writeJsonl("source-search.jsonl", sourceRecords);
+  writeJsonl("github-search.jsonl", githubRecords);
+  writeFile("workspace-manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
 
-console.log(`docs records: ${docsRecords.length}`);
-console.log(`source records: ${sourceRecords.length}`);
-console.log(`github records: ${githubRecords.length}`);
+  verifyOutput(outDir, true);
+  fs.renameSync(outDir, backup);
+  try {
+    fs.renameSync(staging, outDir);
+  } catch (error) {
+    fs.renameSync(backup, outDir);
+    throw error;
+  }
+  fs.rmSync(backup, { recursive: true });
+
+  console.log(`docs records: ${docsRecords.length}`);
+  console.log(`source records: ${sourceRecords.length}`);
+  console.log(`github records: ${githubRecords.length}`);
+} finally {
+  if (!fs.existsSync(backup)) fs.rmSync(temporary, { recursive: true, force: true });
+}
 console.log(`output: ${path.relative(cwd, outDir)}`);
 console.log(sizeSummary());
 
 function exportDocs(): SearchRecord[] {
-  const docsDir = path.join(docsRepo, "docs");
   const records: SearchRecord[] = [];
   for (const file of walk(docsDir)) {
     const rel = path.relative(docsDir, file).replaceAll(path.sep, "/");
@@ -163,13 +276,15 @@ function exportDocs(): SearchRecord[] {
 
 function exportSource(): SearchRecord[] {
   if (!gitDirExists(sourceRepo)) return [];
+  const sourcePath = fs.realpathSync.native(sourceRepo);
   const sha = manifest.source.sha;
   const records: SearchRecord[] = [];
   for (const rel of git(sourceRepo, ["ls-files"])
     .split("\n")
     .filter(Boolean)
     .sort(compareSourcePriority)) {
-    if (!shouldIncludeSource(rel)) continue;
+    if (!shouldIncludeSource(rel) || path.join(sourcePath, rel).startsWith(outputPath + path.sep))
+      continue;
     const file = path.join(sourceRepo, rel);
     const stat = safeStat(file);
     if (!stat?.isFile() || stat.size > maxSourceBytes) continue;
@@ -370,7 +485,7 @@ function writeJsonl(rel: string, records: SearchRecord[]): void {
 }
 
 function writeFile(rel: string, content: string): void {
-  const file = path.join(outDir, rel);
+  const file = path.join(staging, rel);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, content, "utf8");
 }
@@ -381,8 +496,9 @@ function walk(dir: string): string[] {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walk(full));
-    else out.push(full);
+    if (entry.isDirectory()) {
+      if (fs.realpathSync.native(full) !== outputPath) out.push(...walk(full));
+    } else out.push(full);
   }
   return out;
 }

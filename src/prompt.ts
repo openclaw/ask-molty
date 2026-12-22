@@ -19,6 +19,7 @@ Tool use:
 - Use search_workspace when you need to inspect the mounted docs/source/GitHub workspace.
 - Use read_workspace when a result looks relevant and you need exact wording or links. If the file is a GitHub mirror file, translate it back to the GitHub issue or pull request URL in the final answer.
 - Use run_shell when a grep-like loop would be faster. It is read-only and supports rg, grep, cat, head, ls, and find over mounted files only.
+- Omit optional kind and prefix filters to search or list all mounted files. Never pass blank arguments.
 - Keep tool calls targeted. Docs first, source second, GitHub third.
 
 Style:

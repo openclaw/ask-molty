@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /// <reference types="@cloudflare/workers-types" />
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -25,6 +26,11 @@ import worker, {
   oidcTimeouts,
   streamAnswer,
 } from "../src/worker";
+
+if (process.argv.includes("--help") || process.argv.includes("-h")) {
+  console.log("Usage: npm run smoke (set ASK_MOLTY_SKIP_EXPORT_SMOKE=1 for runtime checks only)");
+  process.exit(0);
+}
 
 const root = process.cwd();
 const outDir = path.join(root, "dist", "test");
@@ -84,6 +90,9 @@ await smokeRetrievalBodyCaps();
 if (process.env.ASK_MOLTY_SKIP_EXPORT_SMOKE === "1") {
   console.log("ask-molty smoke ok: runtime checks only");
 } else {
+  execFileSync(process.execPath, ["--test", "scripts/export-options.test.mjs"], {
+    stdio: "inherit",
+  });
   for (const rel of required) {
     const file = path.join(outDir, rel);
     if (!fs.existsSync(file)) throw new Error(`missing ${rel}`);
@@ -328,6 +337,40 @@ async function smokeChatAnswers(): Promise<void> {
 async function smokeInvalidToolArguments(): Promise<void> {
   const secret = "synthetic-tool-secret";
   const commands = ["cat /docs/fixture.md", "head -n 1 /docs/fixture.md", "cat missing"];
+  const invalidScopes = [
+    ...["", "   ", null].flatMap((value) => [
+      ["search_workspace", { kind: value, query: "fixture" }],
+      ["search_workspace", { query: value }],
+      ["search_workspace", { query: "fixture", limit: value }],
+      ["read_workspace", { path: value }],
+      ["list_workspace", { prefix: value }],
+      ["run_shell", { command: value }],
+    ]),
+    ["read_workspace", {}],
+    ["search_workspace", {}],
+    ["run_shell", {}],
+  ] as const;
+  const shellNames = ["rg", "grep", "cat", "head", "ls", "find"];
+  const badShell = [
+    ...["''", "'  '"].flatMap((value) => [
+      ...shellNames.map((name) => name + " " + value),
+      "rg fixture " + value,
+      "grep fixture " + value,
+      "head -n " + value + " /docs/fixture.md",
+    ]),
+    "cat",
+    "head",
+    "rg",
+    "grep",
+    "head -n",
+  ];
+  const extraCalls = [
+    ...invalidScopes.map(([name, args]) => ({ name, arguments: JSON.stringify(args) })),
+    ...[...badShell, ...shellNames.map((name) => name + " --help")].map((command) => ({
+      name: "run_shell",
+      arguments: JSON.stringify({ command }),
+    })),
+  ];
   const invalidArguments = ["null", "[]", '"text"', "42", "true", "{broken"];
   const names = ["search_workspace", "read_workspace", "list_workspace", "run_shell"];
   let rounds = 0;
@@ -350,6 +393,11 @@ async function smokeInvalidToolArguments(): Promise<void> {
                       function: { name, arguments: args },
                     })),
                   ),
+                  ...extraCalls.map((fn, i) => ({
+                    id: "scope-" + i,
+                    type: "function",
+                    function: fn,
+                  })),
                   ...commands.map((command, index) => ({
                     id: `shell-${index}`,
                     type: "function",
@@ -365,6 +413,10 @@ async function smokeInvalidToolArguments(): Promise<void> {
         .filter((message) => message.role === "tool")
         .map((message) => JSON.parse(message.content ?? ""));
       const invalidCount = names.length * invalidArguments.length;
+      const extras = results.splice(invalidCount, extraCalls.length);
+      for (const result of extras.slice(0, invalidScopes.length + badShell.length))
+        assert.ok(result.error, "expected a scope error");
+      for (const result of extras.slice(-shellNames.length)) assert.match(result.output, /usage:/i);
       assert.equal(results.length, invalidCount + commands.length);
       for (const result of results.slice(0, invalidCount)) assert.match(result.error, /arguments/);
       assert.match(results[invalidCount].output, /fixture fixture/);

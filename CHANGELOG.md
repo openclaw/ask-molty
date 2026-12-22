@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reject blank export settings and unsafe output locations before replacing a workspace. Export and smoke help now exit without running the command.
+- Reject blank workspace filters and file arguments, and return usage for all six read-only shell commands with `--help`.
+- Use the stable TypeScript 7 compiler for Worker and script checks.
+
 ## 0.2.2 - 2026-12-21
 
 **Highlights:** Large Gitcrawl workspaces now export without hitting command-line limits. Worker tooling updates include six security fixes.
