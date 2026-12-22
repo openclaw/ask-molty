@@ -183,13 +183,18 @@ function runTool(workspace: WorkspaceFile[], name: string, rawArgs: string): unk
     return { error: "invalid JSON arguments" };
   }
   if (name === "search_workspace") {
-    const query = typeof args.query === "string" ? args.query : "";
-    const kind = typeof args.kind === "string" ? args.kind : undefined;
-    const limit = typeof args.limit === "number" ? args.limit : 8;
+    const { query, kind } = args;
+    if (typeof query !== "string" || !query.trim()) return { error: "search query required" };
+    if (kind !== undefined && kind !== "docs" && kind !== "source" && kind !== "github")
+      return { error: "kind must be docs, source or github" };
+    const { limit = 8 } = args;
+    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1)
+      return { error: "limit must be a positive integer" };
     return { results: searchWorkspace(workspace, query, kind, limit) };
   }
   if (name === "read_workspace") {
     const path = typeof args.path === "string" ? args.path : "";
+    if (!path.trim()) return { error: "workspace path required" };
     const file = readWorkspace(workspace, path);
     if (!file) return { error: `file not mounted: ${path}` };
     return {
@@ -200,7 +205,9 @@ function runTool(workspace: WorkspaceFile[], name: string, rawArgs: string): unk
     };
   }
   if (name === "list_workspace") {
-    const prefix = typeof args.prefix === "string" ? args.prefix.replace(/^\/+/, "") : "";
+    if (args.prefix !== undefined && (typeof args.prefix !== "string" || !args.prefix.trim()))
+      return { error: "prefix must be a nonblank path" };
+    const prefix = args.prefix?.replace(/^\/+/, "") ?? "";
     return {
       files: workspace
         .filter((file) => !prefix || file.path.replace(/^\/+/, "").startsWith(prefix))
@@ -252,14 +259,27 @@ function compactGithubLinks(text: string): string {
 
 type ShellResult = { command: string; output: string } | { error: string };
 
+const shellUsage = new Map([
+  ["rg", "rg <query> [path-prefix]"],
+  ["grep", "grep <query> [path-prefix]"],
+  ["cat", "cat <path>"],
+  ["head", "head [-n count] <path>"],
+  ["ls", "ls [path-prefix]"],
+  ["find", "find [path-prefix]"],
+]);
+
 function runReadOnlyShell(workspace: WorkspaceFile[], command: string): ShellResult {
   const argv = parseShell(command);
   const executable = argv[0];
   if (!executable) return { error: "command required" };
+  const usage = shellUsage.get(executable);
+  if (usage && argv.includes("--help")) return { command, output: "usage: " + usage };
+  if (argv.some((arg) => !arg.trim())) return { error: "command arguments must not be blank" };
   if (["rg", "grep"].includes(executable)) return runRg(workspace, command, argv);
   if (executable === "cat" || executable === "head") {
     const countFlag = executable === "head" && argv[1] === "-n";
     const target = argv[countFlag ? 3 : 1] ?? "";
+    if (!target || (countFlag && !/^\d+$/.test(argv[2] ?? ""))) return { error: "usage: " + usage };
     const file = readWorkspace(workspace, target);
     if (!file) return { error: `file not mounted: ${target}` };
     if (executable === "cat") return { command, output: truncateShell(file.content) };
@@ -277,7 +297,7 @@ function runRg(workspace: WorkspaceFile[], command: string, argv: string[]): She
   const args = argv.slice(1).filter((arg) => !arg.startsWith("-"));
   const query = args[0] ?? "";
   const prefix = normalizeShellPath(args[1] ?? "");
-  if (!query) return { error: "usage: rg <query> [path-prefix]" };
+  if (!query) return { error: "usage: " + shellUsage.get(argv[0] ?? "") };
   const needle = query.toLowerCase();
   const lines: string[] = [];
   for (const file of workspace) {

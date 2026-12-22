@@ -43,8 +43,10 @@ malformed percent encoding, its label keeps the raw path and the answer continue
 
 `run_shell` is deliberately fake and read-only. It supports `rg`, `grep`, `cat`, `head`, `ls`, and `find` over mounted files only. No pipes, redirects, writes, network, or process execution.
 
-Malformed JSON or non-object tool arguments return a tool error so the model can
-recover and continue the answer.
+Malformed JSON, non-object arguments and blank filters return a recoverable tool error.
+Omit the search kind or list prefix to include all mounted files. The six read-only
+shell commands accept `--help` and print usage without reading files. Omit the optional
+path prefix on `rg`, `grep`, `ls` or `find` to use the entire mounted workspace.
 
 ## Local Build
 
@@ -76,6 +78,15 @@ ASK_MOLTY_SOURCE_REPO=../clawdbot5 \
 ASK_MOLTY_GITCRAWL_DB=~/.config/gitcrawl/stores/gitcrawl-store/data/openclaw__openclaw.sync.db \
 npm run export
 ```
+
+Use `npm run export -- --help` for settings or `npm run export -- --version` for the package version. Omit an override to use its default.
+Blank values fail before export. Set `ASK_MOLTY_OUT_DIR` to a dedicated empty directory or an
+earlier Ask Molty export. The exporter builds a replacement next to the output directory
+before swapping it into place. Keep the parent writable and allow space for both copies.
+Modified Markdown under `workspace/` and unrelated files stop replacement. The three JSONL
+search indexes and the manifest are generated metadata. Every export rebuilds them, so keep
+manual edits in the source documents.
+`ASK_MOLTY_MAX_SOURCE_BYTES` accepts nonnegative integers.
 
 The exporter filters Gitcrawl threads and related comments, files, and commits by repository inside SQLite. Large exports no longer need to pass every thread ID on the command line. The Worker reads the JSONL indexes and mounts only the best matches.
 

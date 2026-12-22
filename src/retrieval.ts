@@ -83,7 +83,7 @@ export function searchWorkspace(
 ): Array<{ path: string; kind: string; url?: string; snippet: string; score: number }> {
   const terms = tokenize(query);
   return files
-    .filter((file) => !kind || file.kind === kind)
+    .filter((file) => kind === undefined || file.kind === kind)
     .map((file) => ({
       file,
       score: scoreText(`${file.path}\n${file.url ?? ""}\n${file.content}`, terms),
