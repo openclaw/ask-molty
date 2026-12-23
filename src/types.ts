@@ -21,6 +21,10 @@ export interface SearchRecord {
   rawUrl?: string;
   commit?: string;
   state?: string;
+  dataAsOf?: string;
+  updatedAt?: string;
+  closedAt?: string | null;
+  mergedAt?: string | null;
   number?: number;
   labels?: string[];
   files?: string[];

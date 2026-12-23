@@ -10,6 +10,7 @@ in `openclaw/openclaw:docs/**`.
 - Prompt: `src/prompt.ts`.
 - Retrieval/VFS: `src/retrieval.ts`.
 - Types: `src/types.ts`.
+- Public GitHub refresh: `scripts/refresh-github.ts`, `.github/workflows/github-index.yml`, `scripts/github-index.test.mjs`.
 - Workspace export: `scripts/export-workspace.ts`.
 - Smoke: `scripts/smoke.ts`.
 
@@ -26,7 +27,9 @@ in `openclaw/openclaw:docs/**`.
 - Exporter builds read-only `/workspace/{docs,source,github}` markdown files.
 - Worker does not mount whole workspace per request; it loads indexes, ranks candidates, then mounts selected files.
 - Docs are canonical. Source is implementation truth. GitHub issues/PRs are discussion/status evidence.
-- GitHub data comes from Gitcrawl SQLite (`ASK_MOLTY_GITCRAWL_DB`), not live GitHub inside the Worker.
+- Gitcrawl SQLite (`ASK_MOLTY_GITCRAWL_DB`) is for local workspace exports only. Hosted refresh uses public GitHub APIs and the built-in Actions token. Keep the Worker free of live issue API calls.
+- Keep the manual default read-only and writes gated on main by `ASK_MOLTY_GITHUB_REFRESH`. Checkpoints must never be served. Verify staging before rotating live and previous assets. Preserve the original fallback and public JSONL route.
+- Use first-record `dataAsOf` for the prompt. Missing dates mean outdated. Qualify states by date, warn after seven days and link current lists to GitHub. Keep the refresh byte cap below the stream limit and the list summary bounded.
 - Source files use raw GitHub URLs for on-demand exact reads.
 
 ## Tools
@@ -39,7 +42,7 @@ in `openclaw/openclaw:docs/**`.
 ## Commands
 
 - Install committed dependencies: `npm ci`.
-- Check: `npm run check`.
+- Check: `npm run check`. Run the offline refresh tests alone with `node --test scripts/github-index.test.mjs`.
 - Export real workspace: `npm run export`.
 - Deploy Worker: `npm run deploy`.
 - Formatting: `npm run format`; check with `npm run format:check`.

@@ -48,6 +48,67 @@ Omit the search kind or list prefix to include all mounted files. The six read-o
 shell commands accept `--help` and print usage without reading files. Omit the optional
 path prefix on `rg`, `grep`, `ls` or `find` to use the entire mounted workspace.
 
+## GitHub snapshots
+
+The hosted Worker uses a snapshot of public `openclaw/openclaw` issues and PRs.
+It scans GitHub alongside docs and source for each question. Answers should date
+states and counts **as of** the snapshot, flag data older than seven days and
+point to [live PRs](https://github.com/openclaw/openclaw/pulls?q=is%3Apr+is%3Aopen)
+or [live issues](https://github.com/openclaw/openclaw/issues?q=is%3Aissue+is%3Aopen)
+for current lists. An undated snapshot can support discussion, but cannot establish
+a state or count.
+
+The hourly [refresh workflow](.github/workflows/github-index.yml) starts disabled.
+Preview a single batch without saving progress or changing any release asset:
+
+```sh
+gh workflow run github-index.yml --repo openclaw/ask-molty --ref main -F dry_run=true
+```
+
+Enable scheduled refreshes with the following command. The same switch gates manual
+writes on main. Set it to `false` to stop future writes.
+
+```sh
+gh variable set ASK_MOLTY_GITHUB_REFRESH --repo openclaw/ask-molty --body true
+```
+
+Each run uses the built-in GitHub token to read up to 36 update pages of 100 issues and
+PRs ordered by update time, including changes to old items. It uses the public REST
+API and makes at most 600 requests including release operations. During backfill
+the job defers most comment reads until it knows which threads to keep. Once
+caught up, it spends up to 440 requests per run on comments and missing merge
+dates. The snapshot stays unpublished until all pending details are complete.
+Bootstrap checks for older open items before scanning all updates from May 1, 2026. Subsequent runs replay five minutes and merge by number. Each completed
+scan also checks up to 100 stored GitHub numbers in rotation
+and checks for deletions, transfers and changed comment counts. Removals can take about 11 days at hourly cadence to
+reach the snapshot. A partial scan saves progress in the Actions cache tied to the
+baseline asset ID. Cache eviction resumes from the last live snapshot or restarts
+bootstrap if no dated snapshot exists.
+Only a completed scan with an update in the last 24 hours can go live.
+
+The index keeps all open items and fills the rest of
+25,000 slots with the most recently updated closed or merged items. It includes
+titles, up to six labels and compact excerpts of the body and last four conversation
+comments. File and commit details remain part of the local Gitcrawl export.
+The public `/ask-molty/github-search.jsonl` still returns one search record per
+line. The first record adds `dataAsOf`, the newest GitHub update in UTC. Each row
+includes `updatedAt`, `closedAt` and `mergedAt`. Merged PRs have `state: "closed"`
+and a merge timestamp.
+
+Refresh validates the schema, dates, duplicate numbers and byte size. A drop of more
+than 5% blocks publication. The job uploads a staging asset, downloads and checks its
+digest, then rotates the live snapshot to the previous slot before promoting staging.
+The Worker and public route try `github-search-live.jsonl`, `github-search-previous.jsonl`
+and the original `github-search.jsonl` in order. The original download stays available
+throughout backfill and rotation. Worker deployment is separate.
+
+GitHub is capped at 22,000,000 bytes below the Worker's 24,000,000-byte stream limit.
+The Worker retains ranked matches and at most 100 PRs for a list, plus its total.
+A local Node 24 retrieval test with a 22 MB fixture of 25,000 open PRs, 8.2 MB of
+docs and 18.9 MB of streamed source took 431–564 ms across three runs. Sampled
+heap plus array buffers peaked at 63 MiB. These figures exclude network and model
+latency and are local estimates for the 128 MiB Worker isolate budget.
+
 ## Local Build
 
 Use Node.js 24.24.0 and npm to run the Worker checks without local repositories or a Gitcrawl database.
@@ -91,9 +152,9 @@ manual edits in the source documents.
 The exporter filters Gitcrawl threads and related comments, files, and commits by repository inside SQLite. Large exports no longer need to pass every thread ID on the command line. The Worker reads the JSONL indexes and mounts only the best matches.
 
 The public `/ask-molty/github-search.jsonl` proxy gives uncached upstream requests
-60 seconds to return headers. A header timeout returns HTTP 504 with public CORS
-headers so browser clients can read the failure and retry. The deadline ends when
-headers arrive; it does not limit the artifact body's download time.
+a shared 60-second deadline for response headers across all three slots. A header timeout returns HTTP 504 with public CORS
+headers so browser clients can read the failure and retry. Each body has a separate 60-second deadline. A failed or
+truncated download falls back to the next slot before serving the response.
 
 ## Deploy
 

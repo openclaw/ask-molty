@@ -1,0 +1,64 @@
+name: Refresh GitHub index
+
+on:
+  schedule:
+    - cron: "37 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Measure and validate only
+        type: boolean
+        default: true
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: github-index
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps: &refresh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Restore backfill progress
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/github-search-progress.json
+          key: github-search-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: github-search-v1-
+      - name: Refresh from public GitHub
+        id: index
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/refresh-github.ts
+      - name: Save backfill progress
+        if: env.PUBLISH_INDEX == 'true' && steps.index.outputs.checkpoint == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/github-search-progress.json
+          key: github-search-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+  refresh:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      vars.ASK_MOLTY_GITHUB_REFRESH == 'true' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PUBLISH_INDEX: "true"
+    steps: *refresh

@@ -6,6 +6,7 @@ import fs from "node:fs";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { createHmac } from "node:crypto";
+import { githubGrounding } from "../src/prompt";
 import { normalizeDocsReturnTo } from "../src/auth";
 import {
   buildWorkspace,
@@ -70,6 +71,8 @@ const oidcEnv = {
 };
 const tokenUrl = `${oidcEnv.OPENCLAW_ID_ISSUER}/oauth2/token`;
 
+execFileSync(process.execPath, ["--test", "scripts/github-index.test.mjs"], { stdio: "inherit" });
+await smokeSnapshot();
 smokeAuthRouting();
 await smokeOidcRecovery();
 await smokeApiErrors();
@@ -118,7 +121,7 @@ if (process.env.ASK_MOLTY_SKIP_EXPORT_SMOKE === "1") {
   console.log(`ask-molty smoke ok: ${fileCount} workspace files`);
 }
 
-function chatRequest(secret: string): Request {
+function chatRequest(secret: string, message = "fixture"): Request {
   const payload = base64UrlEncode(
     JSON.stringify({
       provider: "openclaw-id",
@@ -130,7 +133,7 @@ function chatRequest(secret: string): Request {
   return new Request("https://docs.openclaw.ai/ask-molty/api/chat", {
     method: "POST",
     headers: { Origin: "https://docs.openclaw.ai", Cookie: `ask_molty_session=${cookie}` },
-    body: JSON.stringify({ message: "fixture" }),
+    body: JSON.stringify({ message }),
   });
 }
 
@@ -800,7 +803,7 @@ async function smokeJsonlChunkBoundaries(): Promise<void> {
         return new Response(githubIndex);
       },
       async () => {
-        const files = await buildWorkspace(
+        const { files } = await buildWorkspace(
           { ...retrievalEnv, SOURCE_INDEX_URL: sourceIndexUrl },
           "chunkneedle",
         );
@@ -873,7 +876,7 @@ async function smokeRuntimeRetrieval(): Promise<void> {
       return new Response("missing", { status: 522 });
     },
     async () => {
-      const files = await buildWorkspace(
+      const { files } = await buildWorkspace(
         {
           ...env,
           DOCS_ARTIFACTS: fakeR2({
@@ -904,7 +907,7 @@ async function smokeRuntimeRetrieval(): Promise<void> {
       return new Response("missing", { status: 404 });
     },
     async () => {
-      const files = await buildWorkspace(env, "getting started");
+      const { files } = await buildWorkspace(env, "getting started");
       if (
         !files.some(
           (file) =>
@@ -929,7 +932,7 @@ async function smokeRuntimeRetrieval(): Promise<void> {
       return new Response("missing", { status: 404 });
     },
     async () => {
-      const files = await buildWorkspace(env, "obscure fallback phrase");
+      const { files } = await buildWorkspace(env, "obscure fallback phrase");
       if (!files.some((file) => file.url === "https://docs.openclaw.ai/deep/fallback")) {
         throw new Error("runtime retrieval: docs corpus fallback was not mounted");
       }
@@ -944,7 +947,7 @@ async function smokeRuntimeRetrieval(): Promise<void> {
       return new Response("missing", { status: 522 });
     },
     async () => {
-      const files = await buildWorkspace(env, "settings implementation issue");
+      const { files } = await buildWorkspace(env, "settings implementation issue");
       if (!files.some((file) => file.path === "/workspace/docs/unavailable.md")) {
         throw new Error("runtime retrieval: missing docs unavailable workspace note");
       }
@@ -959,8 +962,69 @@ async function smokeRuntimeRetrieval(): Promise<void> {
   console.log("runtime retrieval ok: docs outage keeps source and GitHub context");
 }
 
+async function smokeSnapshot() {
+  const stamp = "2026-05-06T04:00:00Z";
+  const boundary = Date.parse(stamp) + 7 * 86400000;
+  assert.doesNotMatch(githubGrounding(stamp, boundary), /more than 7/);
+  assert.match(githubGrounding(stamp, boundary + 1), /more than 7 days old/);
+  for (const invalid of [undefined, "not a date", "2099-01-01T00:00:00Z"])
+    assert.match(githubGrounding(invalid, boundary), /outdated.*Do not report any state or count/);
+
+  const live = artifactUrls["/ask-molty/github-search.jsonl"]!;
+  for (const slot of ["live", "previous", "legacy"]) {
+    const url = slot === "legacy" ? live.replace("-live", "") : live.replace("-live", "-" + slot);
+    const text =
+      slot === "legacy"
+        ? githubIndex
+        : JSON.stringify({
+            ...JSON.parse(githubIndex),
+            dataAsOf: stamp,
+            state: "closed",
+            mergedAt: stamp,
+            url: "https://github.com/openclaw/openclaw/pull/123",
+          }) + "\n";
+    await withMockNetwork(
+      async (input, init) => {
+        if (input === url) return new Response(text);
+        if (input.startsWith("https://github.com/")) return new Response(null, { status: 404 });
+        if (input.endsWith("docs-search.json"))
+          return Response.json({ entries: [{ url: "/fixture", search: "fixture ".repeat(150) }] });
+        if (input.endsWith("/chat/completions")) {
+          const body: ChatBody = JSON.parse(String(init?.body));
+          const prompt = body.messages[0]!.content!;
+          assert.match(prompt, /Never present GitHub states or counts as current/);
+          assert.match(prompt, /pulls\?q=is%3Apr/);
+          assert.match(prompt, /issues\?q=is%3Aissue/);
+          if (slot === "legacy") assert.match(prompt, /outdated and has no reliable timestamp/);
+          else {
+            assert.ok(prompt.includes(stamp));
+            assert.match(prompt, /as of 2026-05-06/);
+            assert.match(body.messages[1]!.content!, /merged_at: 2026-05-06/);
+          }
+          return Response.json({
+            choices: [{ finish_reason: "stop", message: { role: "assistant", content: "OK" } }],
+          });
+        }
+        return Response.json({ path: "unrelated", search: "unrelated" });
+      },
+      async () => {
+        const secret = "fixture";
+        const env = { OPENAI_API_KEY: "test", ASK_MOLTY_AUTH_SECRET: secret };
+        const chat = await worker.fetch(chatRequest(secret, "GitHub issue settings #123"), env);
+        assert.equal(await chat.text(), "OK");
+        const proxy = await worker.fetch(
+          new Request("https://docs.openclaw.ai/ask-molty/github-search.jsonl"),
+          env,
+        );
+        assert.equal(await proxy.text(), text);
+      },
+    );
+  }
+}
+
 async function smokeOpenPullRequestSummary(): Promise<void> {
   const records = [
+    ...Array.from({ length: 101 }, (_, i) => [100 + i, "pull", "open"]),
     [10, "pull", "open"],
     [11, "pull", "closed"],
     [12, "issues", "open"],
@@ -985,11 +1049,14 @@ async function smokeOpenPullRequestSummary(): Promise<void> {
       return Response.json({ path: "unrelated", search: "unrelated" });
     },
     async () => {
-      const files = await buildWorkspace(retrievalEnv, "list open pull requests");
+      const { files } = await buildWorkspace(retrievalEnv, "list open pull requests");
       const summary = files.find((file) => file.path === "/workspace/github/open-pull-requests.md");
       assert.ok(summary);
-      assert.match(summary.content, /Total open pull requests in indexed GitHub data: 2/);
-      assert.deepEqual(summary.content.match(/PR #\d+/g), ["PR #13", "PR #10"]);
+      assert.match(summary.content, /Total open pull requests in indexed GitHub data: 103/);
+      const pulls = summary.content.match(/PR #\d+/g);
+      assert.equal(pulls?.length, 100);
+      assert.equal(pulls[0], "PR #200");
+      assert.equal(pulls.at(-1), "PR #101");
     },
   );
 }
@@ -1046,7 +1113,7 @@ async function smokeRetrievalFetchTimeout(): Promise<void> {
     await withMockNetwork(
       async (_url, init) => hangUntilAborted(init),
       async () => {
-        const files = await withinDeadline(
+        const { files } = await withinDeadline(
           buildWorkspace(env, "settings implementation issue"),
           "retrieval",
         );
@@ -1078,7 +1145,7 @@ async function smokeRetrievalFetchTimeout(): Promise<void> {
         return new Response("missing", { status: 404 });
       },
       async () => {
-        const files = await withinDeadline(
+        const { files } = await withinDeadline(
           buildWorkspace(env, "settings implementation issue"),
           "source rawUrl",
         );
@@ -1396,9 +1463,13 @@ async function smokeArtifactFetchTimeout(): Promise<void> {
       });
     },
     async () => {
-      const response = await worker.fetch(request, env);
-      if (response.status !== 200) {
-        throw new Error(`artifact fetch: expected 200, got ${response.status}`);
+      const methods = ["HEAD", "GET", "GET", "GET"];
+      const results = await Promise.all(
+        methods.map((method) => worker.fetch(new Request(request, { method }), env)),
+      );
+      for (const [i, response] of results.entries()) {
+        assert.equal(response.status, 200);
+        assert.equal(await response.text(), methods[i] === "HEAD" ? "" : '{"ok":true}\n');
       }
     },
   );
@@ -1433,6 +1504,74 @@ async function smokeArtifactFetchTimeout(): Promise<void> {
       },
     );
 
+    await withMockNetwork(
+      async (url, init) => {
+        if (url === artifactUrl) return hangUntilAborted(init);
+        if (url.includes("-previous")) throw new TypeError("previous unavailable");
+        return new Response(githubIndex);
+      },
+      async () => {
+        const response = await withinDeadline(worker.fetch(request, env), "legacy fallback");
+        assert.equal(await response.text(), githubIndex);
+      },
+    );
+
+    const oldDeadline = retrievalTimeouts.headerMs;
+    retrievalTimeouts.headerMs = 180;
+    try {
+      for (const stall of [false, true]) {
+        await withMockNetwork(
+          async (url) => {
+            if (url === artifactUrl)
+              return stall
+                ? new Response(new ReadableStream())
+                : new Response(githubIndex + "invalid");
+            if (url.includes("-previous"))
+              return new Response(
+                new ReadableStream({
+                  start(controller) {
+                    controller.error(new Error("body failed"));
+                  },
+                }),
+              );
+            if (url.endsWith("/github-search.jsonl")) return new Response(githubIndex);
+            if (url === docsIndexUrl)
+              return Response.json({
+                entries: [{ url: "/fixture", search: "fixture ".repeat(150) }],
+              });
+            return Response.json({ path: "unrelated", search: "unrelated" });
+          },
+          async () => {
+            const { files } = await withinDeadline(
+              buildWorkspace({ ...retrievalEnv, GITHUB_INDEX_URL: artifactUrl }, "settings"),
+              "body fallback",
+            );
+            assert.ok(files.some((file) => file.kind === "github" && file.url?.endsWith("/123")));
+          },
+        );
+      }
+    } finally {
+      retrievalTimeouts.headerMs = oldDeadline;
+    }
+    const oldBody = artifactTimeouts.bodyMs;
+    artifactTimeouts.bodyMs = 30;
+    try {
+      await withMockNetwork(
+        async (url) => {
+          if (url === artifactUrl) return new Response(new ReadableStream());
+          if (url.includes("-previous"))
+            return new Response("partial", { headers: { "Content-Length": "1024" } });
+          return new Response(githubIndex);
+        },
+        async () => {
+          Object.defineProperty(caches.default, "put", { value: async () => undefined });
+          const response = await withinDeadline(worker.fetch(request, env), "public body fallback");
+          assert.equal(await response.text(), githubIndex);
+        },
+      );
+    } finally {
+      artifactTimeouts.bodyMs = oldBody;
+    }
     let slowBodySignal: AbortSignal | null | undefined;
     await withMockNetwork(
       async (_, init) => {
@@ -1622,7 +1761,7 @@ async function smokeRetrievalBodyCaps(): Promise<void> {
       return new Response("missing", { status: 404 });
     },
     async () => {
-      const files = await buildWorkspace(withDocs, "huge source implementation");
+      const { files } = await buildWorkspace(withDocs, "huge source implementation");
       const source = files.find((file) => file.kind === "source");
       if (!source) {
         throw new Error("retrieval body cap: source file was not mounted");
