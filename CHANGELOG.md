@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Retry temporary GitHub server errors on issue and PR pages without advancing the scan cursor.
 - Publish GitHub states after scanning open items and recent closures. Fill comment excerpts over later runs without delaying state updates.
 - Handle out-of-order PR update timestamps during GitHub backfill without skipping intervening threads.
 - Date GitHub status answers, flag stale or undated snapshots and link to live searches. Add an opt-in hourly refresh of public issues, PRs and comments with a resumable backfill and bounded Worker retrieval.

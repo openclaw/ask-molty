@@ -84,7 +84,8 @@ pagination cursor keeps progress independent of out-of-order PR timestamps.
 
 The job checks GitHub’s remaining REST quota after each request. It leaves 200
 requests for other workflows, budgets ten for publication, and stops reading after
-800 requests or 15 minutes. If the quota is tight, the next hourly run resumes
+800 requests or 15 minutes. A temporary server error on a list page allows up
+to four retries within that budget. If the quota is tight, the next hourly run resumes
 from the Actions cache. Eviction restarts from the last published snapshot.
 A PR with an unknown merge date gets a separate lookup before publication.
 The index omits PRs whose merge status remains unknown.
