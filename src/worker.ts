@@ -51,24 +51,24 @@ export default {
     }
     if (!isChatPath(pathname) || request.method !== "POST")
       return new Response("Not found", { status: 404 });
-    if (!isAllowedChatOrigin(request)) return json(request, { error: "origin not allowed" }, 403);
-    if (!(await sessionPayload(request, env)))
-      return json(
-        request,
-        { authenticated: false, error: "OpenClaw ID verification required" },
-        401,
-      );
-    if (!env.OPENAI_API_KEY) return json(request, { error: "OPENAI_API_KEY missing" }, 500);
+    if (!isAllowedChatOrigin(request))
+      return json(request, { code: "origin_not_allowed", error: "origin not allowed" }, 403);
+    const session = await readSession(request, env);
+    if (session instanceof Response) return session;
+    if (!env.OPENAI_API_KEY)
+      return json(request, { code: "chat_not_configured", error: "OPENAI_API_KEY missing" }, 500);
 
     let message = "";
     try {
       const body = await request.json<{ message?: unknown }>();
       message = typeof body.message === "string" ? body.message.trim() : "";
     } catch {
-      return json(request, { error: "Invalid JSON" }, 400);
+      return json(request, { code: "invalid_json", error: "Invalid JSON" }, 400);
     }
-    if (!message) return json(request, { error: "message required" }, 400);
-    if (message.length > maxMessageLength) return json(request, { error: "message too long" }, 400);
+    if (!message)
+      return json(request, { code: "message_required", error: "message required" }, 400);
+    if (message.length > maxMessageLength)
+      return json(request, { code: "message_too_long", error: "message too long" }, 400);
 
     try {
       const workspace = await buildWorkspace(env, message);
@@ -83,7 +83,7 @@ export default {
     } catch (error) {
       const message = publicErrorMessage(error);
       console.error("ask-molty chat failed", { error: message });
-      return json(request, { error: message }, 502);
+      return json(request, { code: "chat_failed", error: message }, 502);
     }
   },
 };
@@ -610,10 +610,12 @@ function isChatPath(pathname: string): boolean {
   return pathname === "/api/chat" || pathname === "/ask-molty/api/chat";
 }
 
-function json(request: Request, data: unknown, status = 200): Response {
+function json(request: Request, data: unknown, status: number): Response {
   const headers = corsHeaders(request);
   headers.set("Content-Type", "application/json");
-  return new Response(JSON.stringify(data), { status, headers });
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-Content-Type-Options", "nosniff");
+  return new Response(request.method === "HEAD" ? null : JSON.stringify(data), { status, headers });
 }
 
 type SessionPayload = {
@@ -622,12 +624,29 @@ type SessionPayload = {
   exp: number;
 };
 
-async function sessionPayload(request: Request, env: Env): Promise<SessionPayload | null> {
+async function readSession(request: Request, env: Env) {
   const cookie = parseCookies(request.headers.get("Cookie")).get(authCookieName);
-  if (!cookie) return null;
-  const payload = await verifySessionCookie(env, cookie, request);
-  if (!payload || payload.exp <= Math.floor(Date.now() / 1000)) return null;
-  return payload;
+  const provider = request.method === "POST" ? undefined : null;
+  if (cookie && !authSecret(env, request)) {
+    const [status, error] = signInErrors.signin_not_configured;
+    return json(
+      request,
+      { authenticated: false, provider, code: "signin_not_configured", error },
+      status,
+    );
+  }
+  const payload = cookie ? await verifySessionCookie(env, cookie, request) : null;
+  if (payload && payload.exp > Math.floor(Date.now() / 1000)) return payload;
+  return json(
+    request,
+    {
+      authenticated: false,
+      provider,
+      code: payload ? "session_expired" : "signin_required",
+      error: "OpenClaw ID verification required",
+    },
+    401,
+  );
 }
 
 async function createSessionCookie(env: Env, payload: SessionPayload, request: Request) {
@@ -656,9 +675,11 @@ async function verifySessionCookie(
 }
 
 async function signValue(env: Env, value: string, request: Request) {
+  const secret = authSecret(env, request);
+  if (!secret) throw new Error("ASK_MOLTY_AUTH_SECRET missing");
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(authSecret(env, request)),
+    new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -670,7 +691,7 @@ async function signValue(env: Env, value: string, request: Request) {
 function authSecret(env: Env, request: Request) {
   if (env.ASK_MOLTY_AUTH_SECRET) return env.ASK_MOLTY_AUTH_SECRET;
   if (isLocalRequest(request)) return env.OPENAI_API_KEY || "ask-molty-local-dev";
-  throw new Error("ASK_MOLTY_AUTH_SECRET missing");
+  return null;
 }
 
 function isLocalRequest(request: Request) {
@@ -687,7 +708,16 @@ function publicErrorMessage(error: unknown) {
   if (!(error instanceof Error)) return "Ask Molty failed";
   const openAiStatus = error.message.match(/^OpenAI error (\d+)/)?.[1];
   if (openAiStatus) return `OpenAI error ${openAiStatus}`;
-  return error.message.replace(/sk-[A-Za-z0-9_-]+/g, "sk-[redacted]");
+  switch (error.message) {
+    case "OpenAI request timed out":
+    case "OpenAI response body idle timed out":
+    case "OpenAI stream missing response body":
+    case "OpenAI response was blocked by content filtering":
+    case "Docs corpus is temporarily unavailable. Please retry in a moment.":
+      return error.message;
+    default:
+      return "Ask Molty failed";
+  }
 }
 
 function parseCookies(header: string | null) {
@@ -740,36 +770,78 @@ function escapeHtml(value: string) {
 }
 
 async function sessionResponse(request: Request, env: Env): Promise<Response> {
-  const headers = corsHeaders(request);
-  headers.set("Content-Type", "application/json");
-  headers.set("Cache-Control", "no-store");
-  headers.set("X-Content-Type-Options", "nosniff");
-  const payload = await sessionPayload(request, env);
-  const authenticated = Boolean(payload);
-  const status = authenticated ? 200 : 401;
-  if (request.method === "HEAD") return new Response(null, { status, headers });
-  return new Response(JSON.stringify({ authenticated, provider: payload?.provider ?? null }), {
-    status,
-    headers,
+  const session = await readSession(request, env);
+  if (session instanceof Response) return session;
+  return json(request, { authenticated: true, provider: session.provider }, 200);
+}
+
+function signInPath(returnTo: string) {
+  return `/ask-molty/sign-in?${new URLSearchParams({ return_to: returnTo })}`;
+}
+
+function authRedirect(url: URL) {
+  return new Response(null, {
+    status: 302,
+    headers: { Location: url.href, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
   });
 }
 
+async function createSignInState(request: Request, env: Env, returnTo: string, restarted?: true) {
+  const exp = Math.floor(Date.now() / 1000) + 600;
+  const payload = base64UrlEncode(JSON.stringify({ r: returnTo, exp, restarted }));
+  return `${payload}.${await signValue(env, payload, request)}`;
+}
+
+async function readSignInState(request: Request, env: Env, state: string) {
+  const [payload, signature, extra] = state.split(".");
+  if (!payload || !signature || extra !== undefined)
+    return signInError(request, "signin_state_invalid");
+  if (!authSecret(env, request)) return signInError(request, "signin_not_configured");
+  if (!constantTimeEqual(signature, await signValue(env, payload, request)))
+    return signInError(request, "signin_state_invalid");
+  try {
+    const { r, exp, restarted } = JSON.parse(base64UrlDecode(payload));
+    if (
+      typeof r !== "string" ||
+      !Number.isSafeInteger(exp) ||
+      exp <= 0 ||
+      (restarted !== undefined && restarted !== true)
+    )
+      return signInError(request, "signin_state_invalid");
+    const returnTo = normalizeDocsReturnTo(r);
+    if (!returnTo) return signInError(request, "signin_response_invalid");
+    return {
+      returnTo,
+      expired: exp < Math.floor(Date.now() / 1000),
+      restarted: restarted === true,
+    };
+  } catch {
+    return signInError(request, "signin_state_invalid");
+  }
+}
+
 async function signInPage(request: Request, env: Env): Promise<Response> {
-  const returnTo =
-    normalizeDocsReturnTo(new URL(request.url).searchParams.get("return_to")) ??
-    "https://docs.clawhub.ai";
-  if (!env.OPENCLAW_ID_CLIENT_ID) return authErrorPage("Sign-in is not configured.", 500);
-  const statePayload = base64UrlEncode(
-    JSON.stringify({ r: returnTo, exp: Math.floor(Date.now() / 1000) + 600 }),
-  );
-  const state = `${statePayload}.${await signValue(env, statePayload, request)}`;
+  const params = new URL(request.url).searchParams;
+  const returnTo = normalizeDocsReturnTo(params.get("return_to"));
+  if (!env.OPENCLAW_ID_CLIENT_ID || !authSecret(env, request))
+    return signInError(request, "signin_not_configured", returnTo);
+  let state = params.get("restart");
+  if (state !== null) {
+    const retry = await readSignInState(request, env, state);
+    if (retry instanceof Response) return retry;
+    if (!retry.restarted || retry.returnTo !== returnTo)
+      return signInError(request, "signin_response_invalid");
+    if (retry.expired) return signInError(request, "signin_state_expired", returnTo);
+  } else {
+    state = await createSignInState(request, env, returnTo ?? "https://docs.clawhub.ai");
+  }
   const authUrl = new URL(`${oidcIssuer(env)}/oauth2/authorize`);
   authUrl.searchParams.set("client_id", env.OPENCLAW_ID_CLIENT_ID);
   authUrl.searchParams.set("redirect_uri", oidcRedirectUri(request));
   authUrl.searchParams.set("response_type", "code");
   authUrl.searchParams.set("scope", "openid profile email");
   authUrl.searchParams.set("state", state);
-  return Response.redirect(authUrl.href, 302);
+  return authRedirect(authUrl);
 }
 
 function oidcIssuer(env: Env) {
@@ -787,24 +859,26 @@ function oidcRedirectUri(request: Request) {
 async function oidcCallback(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state") ?? "";
-  const [statePayload, stateSignature, extra] = state.split(".");
-  if (!code || !statePayload || !stateSignature || extra)
-    return authErrorPage("Invalid sign-in response.", 400);
-  if (!constantTimeEqual(stateSignature, await signValue(env, statePayload, request)))
-    return authErrorPage("Invalid sign-in state.", 400);
-  let returnTo: string | null = null;
-  try {
-    const parsed = JSON.parse(base64UrlDecode(statePayload)) as { r?: string; exp?: number };
-    if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1000))
-      return authErrorPage("Sign-in expired. Please try again.", 400);
-    returnTo = normalizeDocsReturnTo(parsed.r ?? null);
-  } catch {
-    return authErrorPage("Invalid sign-in state.", 400);
-  }
-  if (!returnTo) return authErrorPage("Invalid sign-in response.", 400);
+  const providerError = url.searchParams.get("error");
+  const rawState = url.searchParams.get("state");
+  if (rawState === null)
+    return providerError === null
+      ? signInError(request, "signin_response_invalid")
+      : signInError(request, "provider_error", null, providerError);
+  const state = await readSignInState(request, env, rawState);
+  if (state instanceof Response) return state;
+  const { returnTo } = state;
+  if (providerError !== null)
+    return signInError(request, "provider_error", returnTo, providerError);
+  if (!code) return signInError(request, "signin_response_invalid", returnTo);
   if (!env.OPENCLAW_ID_CLIENT_ID || !env.OPENCLAW_ID_CLIENT_SECRET)
-    return authErrorPage("Sign-in is not configured.", 500);
+    return signInError(request, "signin_not_configured", returnTo);
+  if (state.expired) {
+    if (state.restarted) return signInError(request, "signin_state_expired", returnTo);
+    const restart = new URL(signInPath(returnTo), url);
+    restart.searchParams.set("restart", await createSignInState(request, env, returnTo, true));
+    return authRedirect(restart);
+  }
   const controller = new AbortController();
   const requestTimer = setTimeout(() => controller.abort(), oidcTimeouts.requestMs);
   let tokens: unknown;
@@ -822,21 +896,18 @@ async function oidcCallback(request: Request, env: Env): Promise<Response> {
       }),
       signal: controller.signal,
     });
-    if (!tokenResponse.ok) return authErrorPage("OpenClaw ID verification failed.", 401);
+    if (!tokenResponse.ok) return signInError(request, "token_exchange_failed", returnTo);
     try {
       tokens = await tokenResponse.json();
     } catch (error) {
       if (controller.signal.aborted) throw error;
-      return authErrorPage("OpenClaw ID verification failed.", 401);
+      return signInError(request, "token_exchange_failed", returnTo);
     }
   } catch (error) {
     if (controller.signal.aborted || isTimeoutError(error)) {
-      return authErrorPage("OpenClaw ID verification timed out. Please try again.", 504);
+      return signInError(request, "issuer_timeout", returnTo);
     }
-    return authErrorPage(
-      "OpenClaw ID could not be reached securely. Please try again. If this continues, ask the docs operator to check the issuer configuration, availability, and certificate chain.",
-      502,
-    );
+    return signInError(request, "issuer_unreachable", returnTo);
   } finally {
     clearTimeout(requestTimer);
   }
@@ -848,7 +919,7 @@ async function oidcCallback(request: Request, env: Env): Promise<Response> {
   const claims = decodeJwtClaims(typeof idToken === "string" ? idToken : "");
   const email = typeof claims?.email === "string" ? claims.email : "";
   const subject = email || (typeof claims?.sub === "string" ? claims.sub : "");
-  if (!subject) return authErrorPage("OpenClaw ID verification failed.", 401);
+  if (!subject) return signInError(request, "token_exchange_failed", returnTo);
   const cookie = await createSessionCookie(
     env,
     {
@@ -877,14 +948,58 @@ function decodeJwtClaims(jwt: string): Record<string, unknown> | null {
   }
 }
 
-function authErrorPage(message: string, status: number): Response {
+const signInErrors = {
+  signin_state_expired: [
+    400,
+    "We restarted sign-in once, but the second attempt also took longer than 10 minutes.",
+  ],
+  signin_state_invalid: [400, "Invalid sign-in state."],
+  signin_response_invalid: [400, "Invalid sign-in response."],
+  provider_error: [400, "OpenClaw ID could not complete sign-in."],
+  token_exchange_failed: [401, "OpenClaw ID verification failed."],
+  issuer_timeout: [504, "OpenClaw ID verification timed out. Please try again."],
+  issuer_unreachable: [
+    502,
+    "OpenClaw ID could not be reached securely. Please try again. If this continues, ask the docs operator to check the issuer configuration, availability, and certificate chain.",
+  ],
+  signin_not_configured: [500, "Sign-in is not configured."],
+} as const;
+
+function signInError(
+  request: Request,
+  code: keyof typeof signInErrors,
+  returnTo?: string | null,
+  providerError?: string,
+): Response {
+  const [status, message] = signInErrors[code];
+  const reason =
+    providerError && /^[a-z0-9_]{1,64}$/.test(providerError) ? providerError : undefined;
+  const cancelled = reason === "access_denied";
+  const error = cancelled ? "Sign-in was cancelled at OpenClaw ID." : message;
+  if (request.headers.get("Accept") === "application/json")
+    return json(request, { error, code, provider_error: reason }, status);
+
+  const heading = cancelled
+    ? "Sign-in cancelled"
+    : code === "signin_state_expired"
+      ? "Sign-in expired"
+      : "Verification failed";
+  const detail = reason ? ` (OpenClaw ID reported <code>${escapeHtml(reason)}</code>)` : "";
+  const retry = returnTo
+    ? `<p><a href="${escapeHtml(signInPath(returnTo))}">Sign in again</a></p>`
+    : "";
   return new Response(
-    `<!doctype html><meta charset="utf-8"><title>Ask Molty verification failed</title><style>html{color-scheme:dark;background:#0b0a0a;color:#f4eeee;font:16px system-ui,sans-serif}main{max-width:520px;margin:16vh auto;padding:0 24px}a{color:#ff875f}</style><main><h1>Verification failed</h1><p>${escapeHtml(message)}</p><p><a href="/">Back to docs</a></p></main>`,
+    `<!doctype html><meta charset="utf-8"><title>Ask Molty ${escapeHtml(heading.toLowerCase())}</title>
+<style>html{color-scheme:dark;background:#0b0a0a;color:#f4eeee;font:16px system-ui,sans-serif}main{max-width:520px;margin:16vh auto;padding:0 24px}a{color:#ff875f}code{overflow-wrap:anywhere}</style>
+<main><h1>${escapeHtml(heading)}</h1><p>${escapeHtml(error)}</p>
+<p>Error code <code>${escapeHtml(code)}</code>${detail}</p>
+${retry}<p><a href="/">Back to docs</a></p></main>`,
     {
       status,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
       },
     },
   );
