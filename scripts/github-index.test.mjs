@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { refresh, update, validateIndex, checkProgress, maxBytes } from "./refresh-github.ts";
+import {
+  refresh,
+  update,
+  prepareComments,
+  validateIndex,
+  checkProgress,
+  maxBytes,
+} from "./refresh-github.ts";
 
 const may = "2026-05-01T00:00:00Z";
 const recent = new Date(Date.now() - 300000).toISOString().replace(/\.\d+Z$/, "Z");
@@ -81,14 +88,14 @@ function github(issues) {
       if (failure) return failure;
       if (path === "/repos/openclaw/openclaw/issues") {
         const params = url.searchParams;
-        assert.ok(["open", "all"].includes(params.get("state")));
-        assert.equal(params.get("direction"), "asc");
+        const state = params.get("state");
+        assert.ok(["open", "closed", "all"].includes(state));
+        assert.equal(params.get("direction"), state === "closed" ? "desc" : "asc");
         assert.equal(params.get("sort"), "updated");
         const offset = Number(params.get("after")?.split("+")[1] ?? 0);
         const since = params.get("since") ?? "";
         const eligible = issues.filter(
-          (row) =>
-            row.updated_at >= since && (params.get("state") === "all" || row.state === "open"),
+          (row) => row.updated_at >= since && (state === "all" || row.state === state),
         );
         const next = new URL(url);
         next.searchParams.set("after", "opaque+" + (offset + 100));
@@ -107,6 +114,7 @@ function github(issues) {
         };
         return Response.json({ ...current, html_url: record(number).url });
       }
+      if (path.endsWith("/pulls")) return Response.json([]);
       if (path.includes("/pulls/")) return Response.json({ merged_at: recent });
       if (path.endsWith("/tags/workspace-latest"))
         return Response.json({ id: 42, assets: [...assets.values()].map((item) => item.asset) });
@@ -152,52 +160,66 @@ test("an old PR merges, an issue closes, overlapping pages deduplicate and prese
   assert.equal(data.rows.get(2).mergedAt, recent);
   assert.equal(data.rows.get(2).state, "closed");
   assert.equal(data.rows.get(3).title, "Earlier");
-  assert.match(data.rows.get(2).search, /Public body\nocto: recent comment/);
+  assert.equal(data.rows.get(2).search, "Public body");
+  assert.equal(data.rows.get(2).pendingComments, 1);
   const pages = api.calls.filter((c) => c.url.pathname.endsWith("/issues"));
   assert.equal(Date.parse(pages[0].url.searchParams.get("since")), newest - 300000);
   assert.equal(pages.at(-1).url.searchParams.get("after"), "opaque+100");
 });
 
-test("preview is read-only and a bounded May backfill resumes from its own overlapping checkpoint", async () => {
+function limited(api, quota) {
+  return async (url, init) => {
+    const response = await api.fetch(url, init);
+    response.headers.set("x-ratelimit-remaining", String(--quota));
+    return response;
+  };
+}
+
+test("preview is read-only and the rate-limit reserve checkpoints before the next page", async () => {
   const api = github(
     Array.from({ length: 350 }, (_, i) =>
       issue(i + 1, new Date(Date.parse(may) + i * 120000).toISOString().replace(".000Z", "Z")),
     ),
   );
-  const preview = await refresh("fixture", false, api.fetch, 1);
+  const preview = await refresh("fixture", false, limited(api, 213));
   assert.equal(preview.complete, false);
   assert.equal(preview.items, 100);
-  assert.equal(preview.requests, 13);
+  assert.equal(preview.requests, 3);
   assert.equal(api.calls[2].url.searchParams.get("state"), "open");
 
   let cache;
   const save = (data) => {
     cache = data;
   };
-  const first = await refresh("fixture", true, api.fetch, 1, cache, save);
-  const second = await refresh("fixture", true, api.fetch, 1, cache, save);
+  const first = await refresh("fixture", true, limited(api, 213), cache, save);
+  const second = await refresh("fixture", true, limited(api, 213), cache, save);
   assert.ok(second.items > first.items && second.newest > first.newest);
   assert.ok(api.calls.every(({ method }) => method === "GET"));
   await assert.rejects(
-    refresh("fixture", true, api.fetch, 1, { ...cache, digest: "corrupt" }, save),
+    refresh("fixture", true, api.fetch, { ...cache, digest: "corrupt" }, save),
     /verification failed/,
   );
   assert.ok(!api.find("github-search-live.jsonl"));
   assert.equal(api.find("github-search.jsonl").asset.id, 1);
 });
 
-test("API errors, partial comments and rate limits never publish partial data", async () => {
+test("API errors and rate limits never publish partial data", async () => {
   for (const fail of [
-    (url) => url.pathname.endsWith("/comments") && Response.json([]),
     (url) => url.pathname.endsWith("/issues") && new Response(null, { status: 429 }),
     (url) =>
-      url.pathname.endsWith("/issues") &&
-      Response.json([], { headers: { "x-ratelimit-remaining": "2" } }),
+      url.pathname.endsWith("/tags/workspace-latest") &&
+      Response.json(
+        { id: 42, assets: [{ name: "github-search.jsonl", state: "uploaded" }] },
+        { headers: { "x-ratelimit-remaining": "2" } },
+      ),
     (url) => url.searchParams.has("after") && new Response(null, { status: 502 }),
   ]) {
     const api = github(Array.from({ length: 102 }, (_, i) => issue(i + 1)));
     api.fail = fail;
-    await assert.rejects(refresh("fixture", true, api.fetch), /rate limited|Incomplete GitHub/);
+    await assert.rejects(
+      refresh("fixture", true, api.fetch),
+      /rate limited|budget exceeded|HTTP 502/,
+    );
     assert.ok(api.calls.every(({ method }) => method === "GET"));
     assert.equal(api.find("github-search.jsonl").asset.id, 1);
   }
@@ -255,57 +277,156 @@ test("rotate through older records and remove only confirmed deletions and trans
   assert.ok(!first.rows.has(1) && !first.rows.has(2));
   assert.equal(checked.length, 100);
   checked = [];
-  await update(api.fetch, first.rows, first.newest, 36, first.checkedThrough);
+  await update(api.fetch, first.rows, first.newest, { checkedThrough: first.checkedThrough });
   assert.equal(checked[0], 101);
 });
 
-test("complete missing merge dates and resume pending comments even at an unchanged timestamp", async () => {
-  const api = github(Array.from({ length: 455 }, (_, i) => issue(i + 1)));
-  const first = await update(api.fetch, new Map(), 0);
-  assert.equal(first.pending, 20);
-  assert.equal(first.complete, false);
-  const { rows, newest } = validateIndex(first.text);
-  const second = await update(api.fetch, rows, newest);
-  assert.equal(second.pending, 0);
-  assert.equal(second.complete, true);
-  assert.equal(second.filled, 20);
+test("resolve a missing merge date before publication or omit the PR, then fetch comments separately", async () => {
   const missing = github([
     { ...issue(2), state: "closed", closed_at: recent, pull_request: {}, comments: 101 },
     { ...issue(4), pull_request: {} },
+    { ...issue(6), state: "closed", closed_at: recent, pull_request: {} },
+    { ...issue(8), state: "closed", closed_at: recent, pull_request: {} },
   ]);
   missing.fail = (url) =>
-    url.pathname.endsWith("/2/comments") &&
-    Response.json(
-      (url.searchParams.get("page") === "2"
-        ? ["newest"]
-        : [...Array(97).fill("old"), "one", "two", "three"]
-      ).map((body) => ({ body })),
-    );
-  const result = validateIndex((await update(missing.fetch, new Map(), 0)).text);
+    url.pathname.endsWith("/pulls/8")
+      ? new Response(null, { status: 503 })
+      : url.pathname.endsWith("/pulls/6")
+        ? Response.json({})
+        : url.pathname.endsWith("/2/comments") &&
+          Response.json(
+            (url.searchParams.get("page") === "2"
+              ? ["newest"]
+              : [...Array(97).fill("old"), "one", "two", "three"]
+            ).map((body) => ({ body })),
+          );
+  const snapshot = await update(missing.fetch, new Map(), 0);
+  const result = validateIndex(snapshot.text);
+  assert.ok(!result.rows.has(6) && !result.rows.has(8));
+  assert.deepEqual(
+    snapshot.deferred.map((row) => row.number),
+    [8, 6],
+  );
   assert.equal(result.rows.get(2).mergedAt, recent);
   assert.equal(result.rows.get(4).mergedAt, null);
-  assert.match(result.rows.get(2).search, /newest.*three.*two.*one/s);
-  assert.doesNotMatch(result.rows.get(2).search, /old/);
+  await prepareComments(missing.fetch, snapshot.selected, () => 100);
+  const search = snapshot.selected.find((row) => row.number === 2).search;
+  assert.match(search, /newest.*three.*two.*one/s);
+  assert.doesNotMatch(search, /old/);
 });
 
-test("bootstrap preserves open items last updated before May without importing old closed rows", async () => {
-  const api = github([
-    { ...issue(1, "2026-03-01T00:00:00Z"), state: "closed", closed_at: "2026-03-01T00:00:00Z" },
-    issue(2, "2026-04-01T00:00:00Z"),
-    issue(3),
-  ]);
-  const snapshot = await update(api.fetch, new Map(), 0);
-  const result = validateIndex(snapshot.text);
-  assert.deepEqual([...result.rows.keys()].sort(), [2, 3]);
+test("bootstrap keeps all open and the most recently updated closed records, then replays changes before publishing", async () => {
+  const started = Date.now();
+  const changed = new Date(started).toISOString().replace(/\.\d+Z$/, "Z");
+  const items = [
+    issue(1, "2025-01-01T00:00:00Z"),
+    issue(2, last),
+    ...Array.from({ length: 25150 }, (_, i) => {
+      const date = new Date(Date.parse(last) - i * 1000).toISOString().replace(".000Z", "Z");
+      return { ...issue(i + 3, date), state: "closed", closed_at: date };
+    }),
+  ];
+  for (const number of [4, 6, 8]) items[number - 1].pull_request = {};
+  const displaced = items.at(-1);
+  displaced.updated_at = last;
+  const api = github(items);
+  let cache;
+  const save = (value) => {
+    cache = value;
+  };
+  const first = await refresh("fixture", true, limited(api, 213), undefined, save);
+  assert.equal(first.complete, false);
+  const { scanCursor } = validateIndex(cache.text);
+  assert.equal(scanCursor.phase, "closed");
+  assert.ok(scanCursor.since <= started);
+  const closed = {
+    ...issue(2, changed),
+    title: "Merged during bootstrap",
+    body: "Updated body",
+    state: "closed",
+    closed_at: changed,
+    pull_request: { merged_at: changed },
+  };
+  api.fail = (url) => {
+    if (url.pathname.endsWith("/pulls")) {
+      if (url.searchParams.get("page") === "1")
+        return Response.json([...items.slice(2, 101), issue(26002, "2025-01-01T00:00:00Z")]);
+      return Response.json([{ number: 26000, updated_at: last }, displaced]);
+    }
+    if (url.pathname.endsWith("/issues/26000")) return new Response(null, { status: 410 });
+    if (url.pathname.includes("/pulls/")) return Response.json({});
+    if (url.searchParams.get("state") === "all") {
+      assert.equal(Date.parse(url.searchParams.get("since")), scanCursor.since);
+      return Response.json([closed]);
+    }
+  };
+  const name = "github-search-live.jsonl";
+  const paused = await refresh("fixture", true, limited(api, 466), cache, save);
+  assert.equal(paused.complete, false);
+  assert.deepEqual(validateIndex(cache.text).scanCursor.pulls.checked, [26000]);
+  const result = await refresh("fixture", true, limited(api, 230), cache, save);
+  assert.equal(result.complete, true);
+  assert.equal(result.items, 25000);
+  assert.equal(result.pending, 25000);
+  const { rows } = validateIndex(api.find(name).text);
+  assert.ok(rows.has(1) && rows.has(25002) && !rows.has(25003) && rows.has(displaced.number));
+  assert.equal(rows.get(2).mergedAt, changed);
+  assert.equal(rows.get(2).title, closed.title);
+  assert.equal(rows.get(2).search, closed.body);
+  assert.equal(
+    api.calls.filter(
+      (c) => c.url.pathname.endsWith("/issues") && c.url.searchParams.get("state") === "closed",
+    ).length,
+    251,
+  );
+  assert.ok(
+    api.calls.findIndex((c) => c.method === "PATCH") <
+      api.calls.findIndex((c) => c.url.pathname.endsWith("/comments")),
+  );
+  assert.ok(result.filled > 0 && result.filled < result.pending);
+  assert.ok(result.requests <= 30);
+  assert.equal(api.calls.filter((c) => c.url.pathname.endsWith("/issues/26000")).length, 1);
+  assert.equal(cache.baseId, api.find(name).asset.id);
+  assert.match(validateIndex(cache.text).rows.get(1).search, /recent comment/);
+});
+
+test("hourly publication consumes prepared comments and never waits for a failed comment request", async () => {
+  const items = [issue(1), issue(2)];
+  const api = github(items);
+  const name = "github-search-live.jsonl";
+  api.add(name, existing(24000));
+  let cache;
+  const save = (value) => {
+    cache = value;
+  };
+  const first = await refresh("fixture", true, api.fetch, undefined, save);
+  assert.equal(first.pending, 2);
+  assert.equal(first.filled, 2);
+  const old = api.find(name).asset.id;
+  items[0] = {
+    ...issue(1, new Date().toISOString().replace(/\.\d+Z$/, "Z")),
+    comments: 2,
+    body: "New body",
+  };
+  items.push(issue(24001, new Date().toISOString().replace(/\.\d+Z$/, "Z")), issue(24002));
+  api.fail = (url) =>
+    url.pathname.endsWith("/24001/comments") && new Response(null, { status: 503 });
+  const next = await refresh("fixture", true, api.fetch, cache, save);
+  assert.equal(next.complete, true);
+  assert.equal(next.pending, 3);
+  assert.equal(next.filled, 1);
+  assert.notEqual(api.find(name).asset.id, old);
+  const { rows } = validateIndex(api.find(name).text);
+  assert.match(rows.get(1).search, /New body\nocto: recent comment/);
+  assert.equal(rows.get(1).pendingComments, 2);
+  assert.equal(rows.get(24001).pendingComments, 1);
 });
 
 test("a thread that lost comments after checkpointing can still complete", async () => {
   const api = github([issue(1), { ...issue(2), comments: 102 }]);
-  let reads = 0;
   api.fail = (url) => {
     if (url.pathname.endsWith("/1/comments") || url.searchParams.get("page") === "2")
       return Response.json([]);
-    if (/\/issues\/[12]$/.test(url.pathname) && ++reads <= 2) return null;
     if (url.pathname.endsWith("/issues/1"))
       return Response.json({ ...issue(1), html_url: record(1).url, comments: 0 });
     if (url.pathname.endsWith("/issues/2"))
@@ -313,7 +434,8 @@ test("a thread that lost comments after checkpointing can still complete", async
   };
   const snapshot = await update(api.fetch, new Map(), 0);
   assert.ok(snapshot.complete);
-  const { rows } = validateIndex(snapshot.text);
+  await prepareComments(api.fetch, snapshot.selected, () => 100);
+  const rows = new Map(snapshot.selected.map((row) => [row.number, row]));
   assert.equal(rows.get(1).search, "Public body");
   assert.match(rows.get(2).search, /recent comment/);
 });
@@ -344,15 +466,18 @@ test("an out-of-order PR timestamp does not skip the next page or advance a back
   const save = (checkpoint) => {
     cache = checkpoint;
   };
-  const first = await refresh("fixture", true, api.fetch, 2, cache, save);
+  const first = await refresh("fixture", true, limited(api, 214), cache, save);
   const firstData = validateIndex(cache.text);
-  assert.deepEqual(firstData.scanCursor, { since: Date.parse(may), after: "opaque+100" });
+  assert.equal(firstData.scanCursor.phase, "closed");
+  assert.equal(firstData.scanCursor.after, "opaque+100");
   assert.equal(firstData.newest, Date.parse(items[99].updated_at));
-  const second = await refresh("fixture", true, api.fetch, 1, cache, save);
+  const second = await refresh("fixture", true, limited(api, 213), cache, save);
   assert.equal(first.newest, second.newest);
   const resumed = validateIndex(cache.text);
   assert.ok(resumed.rows.has(101));
-  const final = await update(api.fetch, resumed.rows, resumed.newest, 1, 0, resumed.scanCursor);
+  const final = await update(api.fetch, resumed.rows, resumed.newest, {
+    scanCursor: resumed.scanCursor,
+  });
   assert.equal(final.count, 210);
   assert.equal(final.complete, true);
 });
@@ -366,4 +491,77 @@ test("a next link without a usable GitHub cursor cannot publish a partial scan",
     });
   await assert.rejects(refresh("fixture", true, api.fetch), /Incomplete GitHub pagination/);
   assert.ok(api.calls.every(({ method }) => method === "GET"));
+});
+
+test("a deferred PR remains private until its merge state is known", async () => {
+  const unknown = { ...issue(24002), state: "closed", closed_at: recent, pull_request: {} };
+  const api = github([issue(24001), unknown]);
+  const name = "github-search-live.jsonl";
+  api.add(name, existing(24000));
+  let cache;
+  const save = (value) => {
+    cache = value;
+  };
+  const first = await refresh("fixture", true, limited(api, 213), undefined, save);
+  assert.equal(first.deferredMerges, 1);
+  assert.ok(!validateIndex(api.find(name).text).rows.has(24002));
+  assert.equal(validateIndex(cache.text).rows.get(24002).pendingMerge, true);
+  api.fail = (url) => url.searchParams.get("state") === "all" && Response.json([]);
+  const next = await refresh("fixture", true, api.fetch, cache, save);
+  assert.equal(next.deferredMerges, 0);
+  assert.equal(validateIndex(api.find(name).text).rows.get(24002).mergedAt, recent);
+});
+
+test("a newer unresolved checkpoint row cannot block a verified snapshot", async () => {
+  const api = github([
+    { ...issue(24002), state: "closed", closed_at: recent, pull_request: {} },
+    ...Array.from({ length: 100 }, (_, i) => issue(i + 1, last)),
+  ]);
+  const name = "github-search-live.jsonl";
+  api.add(name, existing(24000));
+  let cache;
+  await refresh("fixture", true, limited(api, 213), undefined, (value) => {
+    cache = value;
+  });
+  assert.equal(validateIndex(cache.text).newest, Date.parse(recent));
+  api.fail = (url) => url.pathname.endsWith("/pulls/24002") && Response.json({});
+  const result = await refresh("fixture", true, api.fetch, cache);
+  assert.equal(result.complete, true);
+  assert.equal(Date.parse(result.newest), Date.parse(last));
+  assert.ok(api.calls.some((call) => call.url.pathname.endsWith("/issues/1")));
+  assert.ok(!validateIndex(api.find(name).text).rows.has(24002));
+});
+
+test("a removal confirmed after publication is applied on the next run", async () => {
+  const items = [issue(20000), issue(22000)];
+  const api = github(items);
+  const name = "github-search-live.jsonl";
+  api.add(name, existing(24000));
+  api.fail = (url) =>
+    url.pathname.endsWith("/comments") || url.pathname.endsWith("/issues/20000")
+      ? new Response(null, { status: 404 })
+      : null;
+  let cache;
+  const first = await refresh("fixture", true, api.fetch, undefined, (value) => {
+    cache = value;
+  });
+  assert.equal(first.filled, 0);
+  items.shift();
+  await refresh("fixture", true, api.fetch, cache);
+  const { rows } = validateIndex(api.find(name).text);
+  assert.ok(!rows.has(20000) && rows.has(22000));
+});
+
+test("an interrupted scan preserves successful pages without changing the release", async () => {
+  for (const status of [429, 502]) {
+    const api = github(Array.from({ length: 110 }, (_, i) => issue(i + 1)));
+    api.fail = (url) => url.searchParams.has("after") && new Response(null, { status });
+    let cache;
+    const result = await refresh("fixture", true, api.fetch, undefined, (value) => {
+      cache = value;
+    });
+    assert.equal(result.complete, false);
+    assert.equal(validateIndex(cache.text).scanCursor.after, "opaque+100");
+    assert.ok(api.calls.every((call) => call.method === "GET"));
+  }
 });
