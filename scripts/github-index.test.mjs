@@ -217,7 +217,7 @@ test("API errors and rate limits never publish partial data", async () => {
     const api = github(Array.from({ length: 102 }, (_, i) => issue(i + 1)));
     api.fail = fail;
     await assert.rejects(
-      refresh("fixture", true, api.fetch),
+      refresh("fixture", true, api.fetch, undefined, undefined, async () => {}),
       /rate limited|budget exceeded|HTTP 502/,
     );
     assert.ok(api.calls.every(({ method }) => method === "GET"));
@@ -557,11 +557,46 @@ test("an interrupted scan preserves successful pages without changing the releas
     const api = github(Array.from({ length: 110 }, (_, i) => issue(i + 1)));
     api.fail = (url) => url.searchParams.has("after") && new Response(null, { status });
     let cache;
-    const result = await refresh("fixture", true, api.fetch, undefined, (value) => {
-      cache = value;
-    });
+    const delays = [];
+    const result = await refresh(
+      "fixture",
+      true,
+      api.fetch,
+      undefined,
+      (value) => {
+        cache = value;
+      },
+      async (delay) => delays.push(delay),
+    );
+    assert.deepEqual(delays, status === 429 ? [] : [1000, 2000, 4000, 8000]);
     assert.equal(result.complete, false);
     assert.equal(validateIndex(cache.text).scanCursor.after, "opaque+100");
     assert.ok(api.calls.every((call) => call.method === "GET"));
   }
+});
+
+test("a transient page 503 retries the same cursor, respecting Retry-After and the publication reserve", async () => {
+  const api = github(Array.from({ length: 110 }, (_, i) => issue(i + 1)));
+  const pages = [];
+  api.fail = (url) => {
+    if (!url.searchParams.has("after")) return null;
+    pages.push(url.href);
+    if (pages.length === 1)
+      return new Response(null, { status: 503, headers: { "Retry-After": "3" } });
+  };
+  const delays = [];
+  const run = (quota) =>
+    refresh("fixture", false, limited(api, quota), undefined, undefined, async (ms) =>
+      delays.push(ms),
+    );
+  const result = await run(215);
+  assert.deepEqual(delays, [3000]);
+  assert.deepEqual(pages, [pages[0], pages[0]]);
+  assert.equal(result.retries, 1);
+  assert.equal(result.requests, 5);
+  assert.equal(result.items, 110);
+  pages.length = 0;
+  await assert.rejects(run(214), /503/);
+  assert.equal(pages.length, 1);
+  assert.ok(api.calls.every(({ method }) => method === "GET"));
 });

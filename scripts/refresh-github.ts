@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { SearchRecord } from "../src/types";
 
 const repo = "openclaw/openclaw";
@@ -591,13 +592,15 @@ export async function refresh(
   fetcher: Request = fetch,
   progress?: Checkpoint,
   save?: (checkpoint: Checkpoint) => void,
+  wait: (ms: number) => Promise<void> = sleep,
 ) {
   const started = Date.now();
   let requests = 0;
+  let retries = 0;
   let quota = maxRequests + reserve;
   const remaining = () =>
     Date.now() - started >= 15 * 60_000 ? 0 : Math.min(maxRequests - requests, quota - reserve);
-  const request: Request = async (url, init) => {
+  async function request(url: string, init?: RequestInit, attempt = 0): Promise<Response> {
     if (requests >= maxRequests || quota <= reserve)
       throw new Error("GitHub request budget exceeded");
     requests++;
@@ -615,12 +618,24 @@ export async function refresh(
     if (left !== null && /^\d+$/.test(left)) quota = Math.min(quota, Number(left));
     if (response.status === 429 || response.status === 403)
       throw new RateLimitError("GitHub request rate limited or denied");
-    if (response.status >= 500)
-      throw new RetryableError("GitHub request failed (HTTP " + response.status + ")");
+    if (response.status >= 500) {
+      const failure = new RetryableError("GitHub request failed (HTTP " + response.status + ")");
+      await response.body?.cancel();
+      const page = url.startsWith(sourceApi + "/issues?") || url.startsWith(sourceApi + "/pulls?");
+      if (!page || init?.method || attempt >= 4 || remaining() <= publicationBudget) throw failure;
+      const after = response.headers.get("retry-after") ?? "0";
+      const minimum = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
+      const delay = Math.max(minimum, 1000 * 2 ** attempt);
+      if (!Number.isFinite(delay) || delay > 30000) throw failure;
+      await wait(delay);
+      if (remaining() <= publicationBudget) throw failure;
+      retries++;
+      return request(url, init, attempt + 1);
+    }
     if (!response.ok && !(init?.redirect === "manual" && removed(response)))
       throw new Error("GitHub request failed or rate limited (HTTP " + response.status + ")");
     return response;
-  };
+  }
   const release: { id: number; assets: Asset[] } = await (
     await request(releaseApi + "/tags/workspace-latest")
   ).json();
@@ -690,6 +705,7 @@ export async function refresh(
     bytes: Buffer.byteLength(result.text),
     newest: new Date(result.newest).toISOString(),
     requests,
+    retries,
     durationMs: Date.now() - started,
   };
 }
