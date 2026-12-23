@@ -106,10 +106,24 @@ Docs chat signs in through OpenClaw ID:
 - `OPENCLAW_ID_ISSUER` defaults to `https://id.openclaw.ai/api/auth`.
 - Set `OPENCLAW_ID_CLIENT_ID` and the `OPENCLAW_ID_CLIENT_SECRET` Worker secret for the registered confidential client.
 - Register `/ask-molty/auth/oidc-callback` on each supported docs host as a redirect URI. Sessions are scoped to the host where sign-in completes.
-- Both `docs.clawhub.ai` and `docs.openclaw.ai` use the same Worker and OpenClaw ID flow; existing GitHub session cookies remain valid until they expire.
+- Wrangler routes `/ask-molty/*` on `docs.openclaw.ai` and `documentation.openclaw.ai` to this Worker. There is no Worker route on `docs.clawhub.ai`. Existing GitHub session cookies remain valid until they expire.
 - OpenClaw docs and source retrieval read from the durable `openclaw-docs` R2 bucket, with the
   public docs host as fallback.
 - Set `ASK_MOLTY_AUTH_SECRET` as a Worker secret to sign docs-only session cookies and sign-in state. It is required outside local development.
+
+If sign-in takes longer than 10 minutes, the Worker restarts it once on the same
+host and preserves the validated return URL. It discards the expired attempt's
+code. If the second attempt expires or verification fails, **Sign in again**
+starts a fresh attempt when the return URL is valid.
+
+Sign-in errors show a stable code. Requests with `Accept: application/json`
+receive the same `code` and `error` message. For `provider_error`, the optional
+`provider_error` field contains the issuer's short error identifier. A cancelled
+sign-in reports `access_denied`. Only a second expiry reports `signin_state_expired`.
+
+Chat and session API errors also include `code`. An expired session reports
+`session_expired`, while a missing or invalid session reports `signin_required`.
+Both return HTTP 401. HEAD session checks still return no body.
 
 OpenClaw ID token exchanges have a 60-second deadline covering both response
 headers and the token body. A stalled exchange shows a retryable verification

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restart an expired OpenClaw ID sign-in once, offer **Sign in again** after a failure, and distinguish expiry, cancellation and other errors with stable codes on sign-in pages and in API responses.
+
 ## 0.2.3 - 2026-12-22
 
 **Highlights:** Fix data loss in v0.2.0, v0.2.1, and v0.2.2. An empty `ASK_MOLTY_OUT_DIR` deleted the current working directory, and `--help` started an export (#50).

@@ -71,6 +71,8 @@ const oidcEnv = {
 const tokenUrl = `${oidcEnv.OPENCLAW_ID_ISSUER}/oauth2/token`;
 
 smokeAuthRouting();
+await smokeOidcRecovery();
+await smokeApiErrors();
 await smokeChatAnswers();
 await smokeInvalidToolArguments();
 await smokeOidcTokenBodyTimeout();
@@ -287,7 +289,12 @@ async function smokeChatAnswers(): Promise<void> {
           "https://docs.openclaw.ai",
         );
         if (test.errorStatus) {
-          assert.deepEqual(await response.json(), { error: test.expected }, test.name);
+          assert.equal(response.headers.get("Cache-Control"), "no-store");
+          assert.deepEqual(
+            await response.json(),
+            { error: test.expected, code: "chat_failed" },
+            test.name,
+          );
         } else {
           assert.equal(response.headers.get("Content-Type"), "text/plain; charset=utf-8");
           assert.equal(response.headers.get("Cache-Control"), "no-store");
@@ -441,6 +448,264 @@ async function smokeInvalidToolArguments(): Promise<void> {
   );
 }
 
+async function smokeApiErrors(): Promise<void> {
+  const origin = "https://docs.openclaw.ai";
+  const chat = origin + "/ask-molty/api/chat";
+  const session = origin + "/ask-molty/api/session";
+  const valid = chatRequest(oidcEnv.ASK_MOLTY_AUTH_SECRET);
+  const post = (body: string) =>
+    new Request(chat, { method: "POST", headers: valid.headers, body });
+
+  async function check(
+    request: Request,
+    status: number,
+    code: string,
+    error: string,
+    env: Env = oidcEnv,
+  ) {
+    const response = await worker.fetch(request, env);
+    assert.equal(response.status, status, code);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    const result = await response.json<{
+      code: string;
+      error: string;
+      authenticated?: boolean;
+      provider?: string | null;
+    }>();
+    assert.equal(result.code, code);
+    assert.equal(result.error, error);
+    if (status === 401) assert.equal(result.authenticated, false);
+    if (request.method === "GET") assert.equal(result.provider, null);
+  }
+
+  const expired = signedFixture({ provider: "openclaw-id", sub: "fixture", exp: 1 });
+  for (const code of ["signin_required", "session_expired"]) {
+    const headers = new Headers({ Origin: origin });
+    if (code === "session_expired") headers.set("Cookie", `ask_molty_session=${expired}`);
+    const error = "OpenClaw ID verification required";
+    await check(new Request(session, { headers }), 401, code, error);
+    await check(new Request(chat, { headers }), 401, code, error);
+    await check(new Request(chat, { method: "POST", headers }), 401, code, error);
+    const head = await worker.fetch(new Request(session, { method: "HEAD", headers }), oidcEnv);
+    assert.equal(head.status, 401);
+    assert.equal(head.body, null);
+  }
+  await check(
+    new Request(chat, { method: "POST" }),
+    403,
+    "origin_not_allowed",
+    "origin not allowed",
+  );
+  await check(valid, 500, "chat_not_configured", "OPENAI_API_KEY missing", {
+    ...oidcEnv,
+    OPENAI_API_KEY: "",
+  });
+  await check(valid, 500, "signin_not_configured", "Sign-in is not configured.", {
+    ...oidcEnv,
+    ASK_MOLTY_AUTH_SECRET: undefined,
+  });
+  await check(post("{"), 400, "invalid_json", "Invalid JSON");
+  await check(post("{}"), 400, "message_required", "message required");
+  await check(
+    post(JSON.stringify({ message: "x".repeat(2001) })),
+    400,
+    "message_too_long",
+    "message too long",
+  );
+  console.log("API errors ok: stable codes, unchanged statuses and session fields");
+}
+
+async function checkSignInError(response: Response, status: number, code: string, retry = true) {
+  assert.equal(response.status, status, code);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.ok(!response.headers.has("Location") && !response.headers.has("Set-Cookie"));
+  assert.match(response.headers.get("content-type") ?? "", /text\/html/);
+  const html = await response.text();
+  assert.ok(html.includes(`<code>${code}</code>`), `expected ${code}`);
+  assert.equal(html.includes(">Sign in again</a>"), retry, code);
+  return html;
+}
+
+async function smokeOidcRecovery(): Promise<void> {
+  const origin = "https://documentation.openclaw.ai";
+  const returnTo = origin + "/install?tab=setup&os=mac#next";
+  const start = new URL("/ask-molty/sign-in", origin);
+  start.searchParams.set("return_to", returnTo);
+  const callback = origin + "/ask-molty/auth/oidc-callback";
+  const exchanges: URLSearchParams[] = [];
+  const originalNow = Date.now;
+  let now = Date.UTC(2026, 0, 1);
+  const existing = signedFixture({ provider: "github", sub: "fixture", exp: now / 1000 + 86400 });
+  const headers = { Cookie: `ask_molty_session=${existing}` };
+
+  async function visit(url: URL) {
+    return worker.fetch(new Request(url, { headers }), oidcEnv);
+  }
+
+  async function jsonError(url: URL) {
+    const request = new Request(url, { headers: { Accept: "application/json" } });
+    const response = await worker.fetch(request, oidcEnv);
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.ok(!response.headers.has("Set-Cookie"));
+    return response.json<{ code: string; error: string; provider_error?: string }>();
+  }
+
+  async function authorize(url: URL) {
+    assert.equal(url.origin, origin);
+    assert.equal(url.pathname, start.pathname);
+    assert.ok(url.searchParams.get("return_to") === returnTo);
+    assert.ok(!url.searchParams.has("code"));
+    const response = await visit(url);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.ok(!response.headers.has("Set-Cookie"));
+    const issuer = new URL(response.headers.get("Location")!);
+    assert.equal(issuer.origin + issuer.pathname, oidcEnv.OPENCLAW_ID_ISSUER + "/oauth2/authorize");
+    assert.ok(issuer.searchParams.get("redirect_uri") === callback);
+    const state = issuer.searchParams.get("state");
+    assert.ok(state);
+    const result = new URL(callback);
+    result.searchParams.set("state", state);
+    result.searchParams.set("code", crypto.randomUUID());
+    return result;
+  }
+
+  async function expire(url: URL) {
+    now += 601_000;
+    const count = exchanges.length;
+    const response = await visit(url);
+    assert.equal(exchanges.length, count, "expired callback exchanged a code");
+    assert.ok(!response.headers.has("Set-Cookie"));
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    return response;
+  }
+
+  async function restart(url: URL) {
+    const response = await expire(url);
+    assert.equal(response.status, 302, "expired sign-in should restart on the Worker");
+    return new URL(response.headers.get("Location")!);
+  }
+
+  async function complete(url: URL) {
+    const count = exchanges.length;
+    const response = await visit(url);
+    assert.equal(response.status, 302);
+    assert.ok(response.headers.get("Location") === returnTo);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.equal(exchanges.length, count + 1);
+    assert.ok(exchanges[count]?.get("code") === url.searchParams.get("code"));
+    assert.ok(exchanges[count]?.get("redirect_uri") === callback);
+    const cookie = response.headers.get("Set-Cookie")?.split(";")[0];
+    assert.ok(cookie);
+    const session = await worker.fetch(
+      new Request(origin + "/ask-molty/api/session", { headers: { Cookie: cookie } }),
+      oidcEnv,
+    );
+    assert.equal(session.status, 200);
+    assert.deepEqual(await session.json(), { authenticated: true, provider: "openclaw-id" });
+  }
+
+  Date.now = () => now;
+  try {
+    await withMockNetwork(
+      async (url, init) => {
+        assert.ok(url === tokenUrl && init?.body instanceof URLSearchParams);
+        exchanges.push(init.body);
+        return Response.json({ id_token: fakeIdToken("fixture@example.test") });
+      },
+      async () => {
+        const fresh = await authorize(start);
+        now += 600_000;
+        await complete(fresh);
+
+        const expired = await authorize(start);
+        const retry = await restart(expired);
+        const changed = new URL(retry);
+        changed.searchParams.set("return_to", origin + "/other");
+        const forged = new URL(retry);
+        forged.searchParams.set("restart", forged.searchParams.get("restart") + "x");
+        await checkSignInError(await visit(changed), 400, "signin_response_invalid", false);
+        await checkSignInError(await visit(forged), 400, "signin_state_invalid", false);
+        await complete(await authorize(retry));
+
+        const first = await authorize(start);
+        const second = await authorize(await restart(first));
+        const stopped = await expire(second);
+        const html = await checkSignInError(stopped, 400, "signin_state_expired");
+        assert.ok(html.includes("expired") && html.includes("10 minutes"));
+        const expiredError = await jsonError(second);
+        assert.equal(expiredError.code, "signin_state_expired");
+        assert.ok(html.includes(expiredError.error));
+        const href = html.match(/href="([^"]+)">Sign in again<\/a>/)?.[1];
+        assert.ok(href);
+        const manual = new URL(href, origin);
+        assert.ok(manual.href === start.href);
+        await complete(await authorize(manual));
+
+        const denied = await authorize(start);
+        denied.searchParams.delete("code");
+        const count = exchanges.length;
+        await checkSignInError(await visit(denied), 400, "signin_response_invalid");
+        denied.searchParams.set("error", "access_denied");
+        denied.searchParams.set("error_description", "private-diagnostic");
+        const cancelled = await checkSignInError(await visit(denied), 400, "provider_error");
+        assert.ok(cancelled.includes("access_denied") && cancelled.includes("cancelled"));
+        assert.ok(!cancelled.includes("private-diagnostic"));
+        const cancellation = await jsonError(denied);
+        assert.equal(cancellation.code, "provider_error");
+        assert.equal(cancellation.provider_error, "access_denied");
+        assert.ok(cancelled.includes(cancellation.error));
+        for (const value of ["login_required", "x".repeat(64), "x".repeat(65), "<script>", "BAD"]) {
+          denied.searchParams.set("error", value);
+          const page = await checkSignInError(await visit(denied), 400, "provider_error");
+          assert.equal(page.includes(value), value === "login_required" || value.length === 64);
+        }
+        denied.searchParams.delete("state");
+        assert.equal((await jsonError(denied)).provider_error, undefined);
+        await checkSignInError(await visit(denied), 400, "provider_error", false);
+        const unconfigured = await worker.fetch(new Request(start), {
+          ...oidcEnv,
+          OPENCLAW_ID_CLIENT_ID: undefined,
+        });
+        await checkSignInError(unconfigured, 500, "signin_not_configured");
+
+        const bad = await authorize(start);
+        bad.searchParams.set("state", bad.searchParams.get("state") + "x");
+        now += 601_000;
+        const past = now / 1000 - 1;
+        for (const request of [
+          new Request(bad),
+          oidcRequest({ r: returnTo, exp: String(past) }),
+          oidcRequest({ r: returnTo, exp: past, restarted: "true" }),
+        ]) {
+          await checkSignInError(
+            await worker.fetch(request, oidcEnv),
+            400,
+            "signin_state_invalid",
+            false,
+          );
+        }
+        for (const exp of [past, past + 600]) {
+          const foreign = oidcRequest({ r: "https://example.test/install", exp });
+          await checkSignInError(
+            await worker.fetch(foreign, oidcEnv),
+            400,
+            "signin_response_invalid",
+            false,
+          );
+        }
+        assert.equal(exchanges.length, count);
+        const session = await visit(new URL("/ask-molty/api/session", origin));
+        assert.deepEqual(await session.json(), { authenticated: true, provider: "github" });
+      },
+    );
+  } finally {
+    Date.now = originalNow;
+  }
+  console.log("OIDC recovery ok: one automatic restart, manual retry and invalid states");
+}
+
 async function smokeOidcTokenBodyTimeout(): Promise<void> {
   const request = oidcRequest();
   const previousTimeout = oidcTimeouts.requestMs;
@@ -468,9 +733,8 @@ async function smokeOidcTokenBodyTimeout(): Promise<void> {
         ),
       async () => {
         const response = await withinDeadline(worker.fetch(request, oidcEnv), "OIDC body");
-        assert.equal(response.status, 504);
-        assert.match(await response.text(), /OpenClaw ID verification timed out/);
-        assert.equal(response.headers.get("set-cookie"), null);
+        const page = await checkSignInError(response, 504, "issuer_timeout");
+        assert.match(page, /OpenClaw ID verification timed out/);
         assert.equal(aborted, true);
       },
     );
@@ -1041,16 +1305,13 @@ async function smokeOidcTokenJsonParse(): Promise<void> {
       },
       async () => {
         const response = await worker.fetch(request, env);
-        assert.equal(response.status, 401, tokenCase.label);
-        assert.match(response.headers.get("content-type") ?? "", /text\/html/, tokenCase.label);
-        assert.equal(response.headers.get("set-cookie"), null, tokenCase.label);
-        const body = await response.text();
+        const body = await checkSignInError(response, 401, "token_exchange_failed");
         assert.match(body, /OpenClaw ID verification failed/, tokenCase.label);
         assert.match(body, /<title>Ask Molty verification failed<\/title>/, tokenCase.label);
       },
     );
   }
-  console.log("oidc token json parse ok: invalid JSON and token shapes return authErrorPage");
+  console.log("oidc token json parse ok: invalid JSON and token shapes fail verification");
 }
 
 async function smokeOidcTokenFetchTimeout(): Promise<void> {
@@ -1064,10 +1325,7 @@ async function smokeOidcTokenFetchTimeout(): Promise<void> {
     },
     async () => {
       const response = await worker.fetch(request, env);
-      assert.equal(response.status, 502);
-      assert.match(response.headers.get("content-type") ?? "", /text\/html/);
-      assert.equal(response.headers.get("set-cookie"), null);
-      const body = await response.text();
+      const body = await checkSignInError(response, 502, "issuer_unreachable");
       assert.match(body, /Ask Molty verification failed/);
       assert.match(body, /try again/);
       assert.match(body, /docs operator/);
@@ -1119,7 +1377,7 @@ async function smokeOidcTokenFetchTimeout(): Promise<void> {
   } finally {
     oidcTimeouts.requestMs = previousRequestMs;
   }
-  console.log("oidc token fetch timeout ok: hung token exchange aborts to authErrorPage");
+  console.log("oidc token fetch timeout ok: hung token exchange aborts to the retry page");
 }
 
 async function smokeArtifactFetchTimeout(): Promise<void> {
@@ -1218,19 +1476,24 @@ async function smokeArtifactFetchTimeout(): Promise<void> {
   console.log("artifact fetch timeout ok: hung proxy fetch aborts to 504");
 }
 
-function oidcRequest(): Request {
-  const encoded = base64UrlEncode(
-    JSON.stringify({
-      r: "https://docs.openclaw.ai/install",
-      exp: Math.floor(Date.now() / 1000) + 600,
-    }),
-  );
+function signedFixture(payload: unknown) {
+  const encoded = base64UrlEncode(JSON.stringify(payload));
   const signature = createHmac("sha256", oidcEnv.ASK_MOLTY_AUTH_SECRET)
     .update(encoded)
     .digest("base64url");
-  return new Request(
-    `https://docs.openclaw.ai/ask-molty/auth/oidc-callback?code=test-code&state=${encoded}.${signature}`,
-  );
+  return `${encoded}.${signature}`;
+}
+
+function oidcRequest(
+  payload: unknown = {
+    r: "https://docs.openclaw.ai/install",
+    exp: Math.floor(Date.now() / 1000) + 600,
+  },
+): Request {
+  const url = new URL("https://docs.openclaw.ai/ask-molty/auth/oidc-callback");
+  url.searchParams.set("state", signedFixture(payload));
+  url.searchParams.set("code", crypto.randomUUID());
+  return new Request(url);
 }
 
 function fakeIdToken(email: string): string {
