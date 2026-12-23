@@ -78,13 +78,18 @@ API and makes at most 600 requests including release operations. During backfill
 the job defers most comment reads until it knows which threads to keep. Once
 caught up, it spends up to 440 requests per run on comments and missing merge
 dates. The snapshot stays unpublished until all pending details are complete.
-Bootstrap checks for older open items before scanning all updates from May 1, 2026. Subsequent runs replay five minutes and merge by number. Each completed
-scan also checks up to 100 stored GitHub numbers in rotation
-and checks for deletions, transfers and changed comment counts. Removals can take about 11 days at hourly cadence to
-reach the snapshot. A partial scan saves progress in the Actions cache tied to the
-baseline asset ID. Cache eviction resumes from the last live snapshot or restarts
-bootstrap if no dated snapshot exists.
-Only a completed scan with an update in the last 24 hours can go live.
+
+Bootstrap reads open items first, then scans all updates from May 1, 2026.
+The workflow saves GitHub’s pagination cursor between batches because a PR
+can have a later update timestamp than the records that follow it. Incremental
+scans replay five minutes and merge by number.
+
+Each completed scan also checks up to 100 stored threads in rotation for deletions,
+transfers and changed comment counts. At hourly cadence, removals can take about
+11 days to reach the snapshot. A partial scan saves progress in the Actions cache
+tied to the baseline asset ID. Cache eviction resumes from the last live snapshot
+or restarts bootstrap if no dated snapshot exists. Only a completed scan with an
+update in the last 24 hours can go live.
 
 The index keeps all open items and fills the rest of
 25,000 slots with the most recently updated closed or merged items. It includes

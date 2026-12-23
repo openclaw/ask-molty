@@ -84,16 +84,17 @@ function github(issues) {
         assert.ok(["open", "all"].includes(params.get("state")));
         assert.equal(params.get("direction"), "asc");
         assert.equal(params.get("sort"), "updated");
-        const offset = (Number(params.get("page")) - 1) * 100;
+        const offset = Number(params.get("after")?.split("+")[1] ?? 0);
         const since = params.get("since") ?? "";
-        return Response.json(
-          issues
-            .filter(
-              (row) =>
-                row.updated_at >= since && (params.get("state") === "all" || row.state === "open"),
-            )
-            .slice(offset, offset + 100),
+        const eligible = issues.filter(
+          (row) =>
+            row.updated_at >= since && (params.get("state") === "all" || row.state === "open"),
         );
+        const next = new URL(url);
+        next.searchParams.set("after", "opaque+" + (offset + 100));
+        const headers =
+          eligible.length > offset + 100 ? { Link: "<" + next.href + '>; rel="next"' } : {};
+        return Response.json(eligible.slice(offset, offset + 100), { headers });
       }
       if (path.endsWith("/comments"))
         return Response.json([{ user: { login: "octo" }, body: "recent comment" }]);
@@ -154,7 +155,7 @@ test("an old PR merges, an issue closes, overlapping pages deduplicate and prese
   assert.match(data.rows.get(2).search, /Public body\nocto: recent comment/);
   const pages = api.calls.filter((c) => c.url.pathname.endsWith("/issues"));
   assert.equal(Date.parse(pages[0].url.searchParams.get("since")), newest - 300000);
-  assert.equal(pages.at(-1).url.searchParams.get("page"), "2");
+  assert.equal(pages.at(-1).url.searchParams.get("after"), "opaque+100");
 });
 
 test("preview is read-only and a bounded May backfill resumes from its own overlapping checkpoint", async () => {
@@ -166,9 +167,9 @@ test("preview is read-only and a bounded May backfill resumes from its own overl
   const preview = await refresh("fixture", false, api.fetch, 1);
   assert.equal(preview.complete, false);
   assert.equal(preview.items, 100);
-  assert.equal(preview.requests, 14);
+  assert.equal(preview.requests, 13);
   assert.equal(api.calls[2].url.searchParams.get("state"), "open");
-  assert.equal(api.calls[3].url.searchParams.get("since"), may);
+
   let cache;
   const save = (data) => {
     cache = data;
@@ -192,7 +193,7 @@ test("API errors, partial comments and rate limits never publish partial data", 
     (url) =>
       url.pathname.endsWith("/issues") &&
       Response.json([], { headers: { "x-ratelimit-remaining": "2" } }),
-    (url) => url.searchParams.get("page") === "2" && new Response(null, { status: 502 }),
+    (url) => url.searchParams.has("after") && new Response(null, { status: 502 }),
   ]) {
     const api = github(Array.from({ length: 102 }, (_, i) => issue(i + 1)));
     api.fail = fail;
@@ -326,4 +327,43 @@ test("reconciliation removes a deleted comment even when the issue update time d
   const row = validateIndex(result.text).rows.get(1);
   assert.equal(row.commentCount, 0);
   assert.equal(row.search, "Public body");
+});
+
+test("an out-of-order PR timestamp does not skip the next page or advance a backfill checkpoint", async () => {
+  const items = Array.from({ length: 210 }, (_, i) =>
+    issue(i + 1, new Date(Date.parse(may) + i * 60000).toISOString().replace(".000Z", "Z")),
+  );
+  for (const item of items) {
+    item.state = "closed";
+    item.closed_at = item.updated_at;
+  }
+  for (const item of items.slice(70, 100)) item.updated_at = "2026-05-02T01:29:47Z";
+  items[99].updated_at = "2026-05-03T00:00:00Z";
+  const api = github(items);
+  let cache;
+  const save = (checkpoint) => {
+    cache = checkpoint;
+  };
+  const first = await refresh("fixture", true, api.fetch, 2, cache, save);
+  const firstData = validateIndex(cache.text);
+  assert.deepEqual(firstData.scanCursor, { since: Date.parse(may), after: "opaque+100" });
+  assert.equal(firstData.newest, Date.parse(items[99].updated_at));
+  const second = await refresh("fixture", true, api.fetch, 1, cache, save);
+  assert.equal(first.newest, second.newest);
+  const resumed = validateIndex(cache.text);
+  assert.ok(resumed.rows.has(101));
+  const final = await update(api.fetch, resumed.rows, resumed.newest, 1, 0, resumed.scanCursor);
+  assert.equal(final.count, 210);
+  assert.equal(final.complete, true);
+});
+
+test("a next link without a usable GitHub cursor cannot publish a partial scan", async () => {
+  const api = github([issue(1)]);
+  api.fail = (url) =>
+    url.pathname.endsWith("/issues") &&
+    Response.json([issue(1)], {
+      headers: { Link: '<https://api.github.com/issues?page=2>; rel="next"' },
+    });
+  await assert.rejects(refresh("fixture", true, api.fetch), /Incomplete GitHub pagination/);
+  assert.ok(api.calls.every(({ method }) => method === "GET"));
 });
