@@ -10,6 +10,7 @@ const uploads = "https://uploads.github.com/repos/openclaw/ask-molty/releases";
 const original = "github-search.jsonl";
 const live = "github-search-live.jsonl";
 const previous = "github-search-previous.jsonl";
+type ScanCursor = { since: number; after?: string };
 type Checkpoint = { baseId: number; text: string; digest: string };
 const start = Date.parse("2026-05-01T00:00:00Z");
 const hour = 3_600_000;
@@ -23,6 +24,7 @@ type RecordRow = SearchRecord & {
   pendingComments?: number;
   pendingMerge?: boolean;
   checkedThrough?: number;
+  scanCursor?: ScanCursor;
   updatedAt: string;
   state: "open" | "closed";
 };
@@ -102,12 +104,14 @@ export function validateIndex(text: string, legacy = false) {
   const rows = new Map<number, RecordRow>();
   let newest = 0;
   let asOf: string | undefined;
+  let scanCursor: ScanCursor | undefined;
   let checkedThrough = 0;
   for (const line of text.trimEnd().split("\n")) {
     const row: RecordRow = JSON.parse(line);
     checkRow(row, legacy);
     if (!rows.size) {
       asOf = row.dataAsOf;
+      scanCursor = row.scanCursor;
       checkedThrough = row.checkedThrough ?? 0;
       if (!Number.isSafeInteger(checkedThrough) || checkedThrough < 0)
         throw new Error("Invalid reconciliation cursor");
@@ -116,11 +120,20 @@ export function validateIndex(text: string, legacy = false) {
     if (!legacy) newest = Math.max(newest, Date.parse(row.updatedAt));
     delete row.dataAsOf;
     delete row.checkedThrough;
+    delete row.scanCursor;
     rows.set(row.number, row);
   }
   if (!legacy && (!validDate(asOf) || Date.parse(asOf) !== newest))
     throw new Error("Invalid GitHub watermark");
-  return { rows, newest, checkedThrough };
+  if (
+    scanCursor !== undefined &&
+    (!Number.isSafeInteger(scanCursor?.since) ||
+      scanCursor.since < 0 ||
+      (scanCursor.after !== undefined &&
+        (typeof scanCursor.after !== "string" || !scanCursor.after)))
+  )
+    throw new Error("Invalid GitHub scan cursor");
+  return { rows, newest, checkedThrough, scanCursor };
 }
 
 export function checkProgress(
@@ -172,34 +185,34 @@ function toRecord(issue: Issue): RecordRow {
   return row;
 }
 
-async function readPage(request: Request, since: number, page: number, olderOpen: boolean) {
+async function readPage(request: Request, { since, after }: ScanCursor) {
   const url = new URL(sourceApi + "/issues");
   url.search = new URLSearchParams({
-    state: olderOpen ? "open" : "all",
+    state: since ? "all" : "open",
     sort: "updated",
     direction: "asc",
     ...(since ? { since: new Date(since).toISOString().replace(".000Z", "Z") } : {}),
     per_page: "100",
-    page: String(page),
+    ...(after ? { after } : {}),
   }).toString();
   const response = await request(url.href);
   const issues: Issue[] = await response.json();
   if (!Array.isArray(issues) || issues.length > 100) throw new Error("Invalid issues page");
-  let last = since;
   for (const issue of issues) {
     if (
       !validDate(issue.updated_at) ||
-      Date.parse(issue.updated_at) < last ||
       !Number.isSafeInteger(issue.comments) ||
       issue.comments < 0 ||
       (issue.body !== null && typeof issue.body !== "string")
     )
-      throw new Error("Invalid issue or page order");
-    last = Date.parse(issue.updated_at);
+      throw new Error("Invalid issue in GitHub page");
   }
-  const more = issues.length === 100 || response.headers.get("link")?.includes('rel="next"');
-  if (!issues.length && more) throw new Error("Incomplete GitHub page");
-  return { batch: issues.map(toRecord), more };
+  const links = response.headers.get("link") ?? "";
+  const next = links.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+  const cursor = next ? new URL(next).searchParams.get("after") : null;
+  if (links.includes('rel="next"') && (!cursor || !issues.length || cursor === after))
+    throw new Error("Incomplete GitHub pagination");
+  return { batch: issues.map(toRecord), cursor };
 }
 
 function removed(response: Response) {
@@ -282,16 +295,15 @@ export async function update(
   prior: number,
   pages = 36,
   checkedThrough = 0,
+  resume?: ScanCursor,
 ) {
-  let olderOpen = prior < start;
-  let since = Math.max(olderOpen ? 0 : start, prior - overlap);
-  let page = 1;
+  let scan: ScanCursor = resume ?? { since: prior ? Math.max(start, prior - overlap) : 0 };
   let complete = false;
   for (let i = 0; i < pages; i++) {
-    const { batch, more } = await readPage(request, since, page, olderOpen);
+    const { batch, cursor } = await readPage(request, scan);
     for (const row of batch) {
-      if (olderOpen && Date.parse(row.updatedAt) >= start) break;
       const priorRow = rows.get(row.number);
+      if (priorRow && priorRow.updatedAt > row.updatedAt) continue;
       if (
         priorRow?.updatedAt === row.updatedAt &&
         priorRow.state === row.state &&
@@ -301,23 +313,12 @@ export async function update(
         continue;
       rows.set(row.number, row);
     }
-    if (olderOpen && (!more || Date.parse(batch.at(-1)!.updatedAt) >= start)) {
-      olderOpen = false;
-      since = start;
-      page = 1;
-      i--;
-      continue;
-    }
-    if (!more) {
+    // PR timestamps can be later than subsequent rows in GitHub's issues feed.
+    if (cursor) scan = { since: scan.since, after: cursor };
+    else if (!scan.since) scan = { since: start };
+    else {
       complete = true;
       break;
-    }
-    const next = Date.parse(batch.at(-1)!.updatedAt) - 1000;
-    if (next > since) {
-      since = next;
-      page = 1;
-    } else {
-      page++;
     }
   }
   if (complete) checkedThrough = await reconcile(request, rows, checkedThrough);
@@ -344,13 +345,17 @@ export async function update(
   if (!selected.length) throw new Error("Empty GitHub index");
   const pending = selected.filter(needsDetails).length;
   const dataAsOf = sorted.find((row) => rows.has(row.number) && selected.includes(row))!.updatedAt;
+  const scanCursor = complete ? undefined : scan;
   const text =
     selected
-      .map((row, i) => JSON.stringify(i === 0 ? { ...row, dataAsOf, checkedThrough } : row))
+      .map((row, i) =>
+        JSON.stringify(i === 0 ? { ...row, dataAsOf, checkedThrough, scanCursor } : row),
+      )
       .join("\n") + "\n";
-  const { newest } = validateIndex(text);
+  const { newest, scanCursor: cursor } = validateIndex(text);
   return {
     text,
+    cursor,
     newest,
     count: selected.length,
     open: selected.filter((row) => row.state === "open").length,
@@ -460,7 +465,14 @@ export async function refresh(
   const records = resume.newest ? resume.rows : new Map<number, RecordRow>();
   const before = records.size;
   const pendingBefore = [...records.values()].filter(needsDetails).length;
-  const result = await update(request, records, resume.newest, pages, resume.checkedThrough);
+  const result = await update(
+    request,
+    records,
+    resume.newest,
+    pages,
+    resume.checkedThrough,
+    resume.scanCursor,
+  );
   checkProgress(
     result.count,
     result.complete ? Math.max(before, baseline.rows.size) : before,
@@ -468,7 +480,9 @@ export async function refresh(
     resume.newest,
     result.complete,
     Date.now(),
-    result.pending < pendingBefore,
+    result.pending < pendingBefore ||
+      result.cursor?.after !== resume.scanCursor?.after ||
+      result.cursor?.since !== resume.scanCursor?.since,
   );
   if (write) {
     if (result.complete) await publish(request, release, result.text);
