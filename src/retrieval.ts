@@ -4,8 +4,9 @@ const docsCorpusUrl = "https://docs.openclaw.ai/llms-full.txt";
 const docsCorpusFallbackUrl = "https://docs.openclaw.ai/.well-known/llms-full.txt";
 const docsSearchIndexUrl = "https://docs.openclaw.ai/docs-search.json";
 const sourceIndexUrl = "https://docs.openclaw.ai/source-index.jsonl";
-export const githubIndexUrl =
-  "https://github.com/openclaw/ask-molty/releases/download/workspace-latest/github-search.jsonl";
+const releaseUrl = "https://github.com/openclaw/ask-molty/releases/download/workspace-latest/";
+export const githubIndexUrl = releaseUrl + "github-search-live.jsonl";
+
 const minDocsLength = 1000;
 const loadTextRetryDelaysMs = [150, 450];
 export const retrievalTimeouts = {
@@ -19,10 +20,12 @@ export const maxSourceRawBytes = maxSourceRawChars * 3;
 interface RecordSelection {
   matches: SearchRecord[];
   summaryRecords: SearchRecord[];
+  openPulls: number;
+  dataAsOf?: string;
   parsedRecords: number;
 }
 
-export async function buildWorkspace(env: Env, query: string): Promise<WorkspaceFile[]> {
+export async function buildWorkspace(env: Env, query: string) {
   const sourceLimit = sourceSeeking(query) ? 10 : 5;
   const githubLimit = githubSeeking(query) ? 12 : 4;
   const [docsResult, sourceSelection, githubSelection] = await Promise.all([
@@ -67,12 +70,12 @@ export async function buildWorkspace(env: Env, query: string): Promise<Workspace
 
   const files: WorkspaceFile[] = [];
   if (!docs.length) files.push(docsUnavailableFile());
-  const githubSummary = githubSummaryFile(githubSelection.summaryRecords, query);
+  const githubSummary = githubSummaryFile(githubSelection, query);
   if (githubSummary) files.push(githubSummary);
   for (const record of docMatches) files.push(recordToWorkspaceFile(record));
   for (const record of sourceMatches) files.push(await sourceToWorkspaceFile(record));
   for (const record of githubMatches) files.push(githubToWorkspaceFile(record));
-  return dedupeWorkspace(files).slice(0, 32);
+  return { files: dedupeWorkspace(files).slice(0, 32), dataAsOf: githubSelection.dataAsOf };
 }
 
 export function searchWorkspace(
@@ -154,23 +157,55 @@ async function loadTextPrefix(url: string, maxBytes: number): Promise<string> {
 }
 
 async function fetchWithHeaderTimeout(url: string): Promise<Response> {
-  const controller = new AbortController();
-  const headerTimer = setTimeout(() => controller.abort(), retrievalTimeouts.headerMs);
-  try {
-    return await fetch(url, {
-      cf: { cacheEverything: true, cacheTtl: 300 },
-      signal: controller.signal,
-    });
-  } catch (error) {
-    if (isTimeoutError(error)) {
-      const timeout = new Error(`Unable to load ${url}: timed out`);
-      timeout.name = "TimeoutError";
-      throw timeout;
+  return fetchArtifact(url, retrievalTimeouts.headerMs, 300, (response) => response);
+}
+
+export async function fetchArtifact<T>(
+  url: string,
+  timeoutMs: number,
+  cacheTtl: number,
+  consume: (response: Response, signal: AbortSignal) => T | Promise<T>,
+  bodyMs?: number,
+): Promise<T> {
+  const urls =
+    url === githubIndexUrl
+      ? [url, releaseUrl + "github-search-previous.jsonl", releaseUrl + "github-search.jsonl"]
+      : [url];
+  let deadline = Date.now() + timeoutMs;
+  let failure: unknown;
+  for (const [index, candidate] of urls.entries()) {
+    const controller = new AbortController();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    let timer = setTimeout(() => controller.abort(), remaining / (urls.length - index));
+    let bodyStarted = 0;
+    try {
+      const response = await fetch(candidate, {
+        cf: { cacheEverything: true, cacheTtl },
+        signal: controller.signal,
+      });
+      if (response.ok || (!failure && index === urls.length - 1)) {
+        if (bodyMs) {
+          clearTimeout(timer);
+          bodyStarted = Date.now();
+          timer = setTimeout(() => controller.abort(), bodyMs);
+        }
+        return await consume(response, controller.signal);
+      }
+      await response.body?.cancel();
+    } catch (error) {
+      failure = controller.signal.aborted
+        ? Object.assign(new Error("Download timed out"), { name: "TimeoutError" })
+        : error;
+    } finally {
+      if (bodyStarted) deadline += Date.now() - bodyStarted;
+      clearTimeout(timer);
     }
-    throw error;
-  } finally {
-    clearTimeout(headerTimer);
   }
+  if (failure && !isTimeoutError(failure)) throw failure;
+  const timeout = new Error(`Unable to load ${url}: timed out`);
+  timeout.name = "TimeoutError";
+  throw timeout;
 }
 
 async function readCappedText(
@@ -290,6 +325,13 @@ async function loadSearchSelection(
   }
 
   try {
+    if (kind === "github")
+      return await fetchArtifact(url, retrievalTimeouts.headerMs, 300, async (response, signal) => {
+        if (!response.ok || !response.body) throw new Error("GitHub index unavailable");
+        const selection = await selectJsonlStream(response.body, kind, query, limit, signal);
+        if (!selection.parsedRecords) throw new Error("GitHub index empty");
+        return selection;
+      });
     const response = await fetchWithHeaderTimeout(url);
     if (!response.ok || !response.body)
       throw new Error(`Unable to load ${url}: ${response.status}`);
@@ -302,7 +344,7 @@ async function loadSearchSelection(
       error: error instanceof Error ? error.message : String(error),
     });
   }
-  return { matches: [], summaryRecords: [], parsedRecords: 0 };
+  return { matches: [], summaryRecords: [], openPulls: 0, parsedRecords: 0 };
 }
 
 async function loadR2Text(env: Env, key: string): Promise<string | null> {
@@ -398,22 +440,38 @@ async function selectJsonlStream(
   kind: SearchRecord["kind"],
   query: string,
   limit: number,
+  signal?: AbortSignal,
 ): Promise<RecordSelection> {
   const reader = stream.getReader();
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
   const terms = tokenize(query);
   const ranked: Array<{ record: SearchRecord; score: number }> = [];
   const summaryRecords: SearchRecord[] = [];
   const listPulls = kind === "github" && wantsOpenPullRequestList(query);
   let parsedRecords = 0;
+  let openPulls = 0;
+  let dataAsOf: string | undefined;
   let buffer = "";
 
   const processLine = (line: string) => {
     const record = parseJsonlRecord(line, kind);
-    if (!record) return;
+    if (!record) {
+      if (kind === "github" && line.trim()) throw new Error("Invalid GitHub JSONL");
+      return;
+    }
+    if (!parsedRecords && kind === "github") dataAsOf = record.dataAsOf;
     parsedRecords += 1;
     if (listPulls && record.state === "open" && githubRecordType(record) === "pull request") {
-      summaryRecords.push(record);
+      openPulls++;
+      if (summaryRecords.length < 100 || (record.number ?? 0) > (summaryRecords[99]?.number ?? 0)) {
+        summaryRecords.push(record);
+        summaryRecords.sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
+        if (summaryRecords.length > 100) summaryRecords.pop();
+      }
     }
     const score = recordScore(record, terms);
     if (score <= 0) return;
@@ -428,6 +486,7 @@ async function selectJsonlStream(
   try {
     while (true) {
       const { done, value } = await reader.read();
+      if (signal?.aborted) throw new Error("GitHub body timeout");
       if (done) break;
       if (!value?.byteLength) continue;
       const remainingBytes = maxJsonlStreamBytes - totalBytes;
@@ -438,6 +497,7 @@ async function selectJsonlStream(
       buffer = lines.pop() ?? "";
       for (const line of lines) processLine(line);
       if (totalBytes === maxJsonlStreamBytes || buffer.length > 1_048_576) {
+        if (kind === "github") throw new Error("GitHub index over limit");
         buffer = "";
         break;
       }
@@ -447,13 +507,16 @@ async function selectJsonlStream(
       if (buffer.trim()) processLine(buffer);
     }
   } finally {
-    await reader.cancel().catch(() => undefined);
+    signal?.removeEventListener("abort", cancel);
+    cancel();
   }
 
   ranked.sort((a, b) => b.score - a.score);
   return {
     matches: ranked.slice(0, limit).map((item) => item.record),
     summaryRecords,
+    openPulls,
+    dataAsOf,
     parsedRecords,
   };
 }
@@ -504,7 +567,10 @@ function githubToWorkspaceFile(record: SearchRecord): WorkspaceFile {
     `github_type: ${JSON.stringify(type)}`,
     record.title ? `title: ${JSON.stringify(record.title)}` : "",
     record.number ? `number: ${record.number}` : "",
-    record.state ? `state: ${record.state}` : "",
+    record.state ? `state: ${record.mergedAt ? "merged" : record.state}` : "",
+    record.updatedAt ? `updated_at: ${record.updatedAt}` : "",
+    record.closedAt ? `closed_at: ${record.closedAt}` : "",
+    record.mergedAt ? `merged_at: ${record.mergedAt}` : "",
     record.url ? `url: ${record.url}` : "",
     labels,
     files,
@@ -517,22 +583,21 @@ function githubToWorkspaceFile(record: SearchRecord): WorkspaceFile {
     kind: "github",
     url: record.url,
     content:
-      `${frontmatter}\n\n# ${label}: ${record.title ?? record.path}\n\nGitHub: ${markdownLink(label, record.url)}\nState: ${record.state ?? ""}\n\n${record.search}`.slice(
+      `${frontmatter}\n\n# ${label}: ${record.title ?? record.path}\n\nGitHub: ${markdownLink(label, record.url)}\nSnapshot state: ${record.mergedAt ? "merged" : (record.state ?? "")}\n\n${record.search}`.slice(
         0,
         5000,
       ),
   };
 }
 
-function githubSummaryFile(records: SearchRecord[], query: string): WorkspaceFile | undefined {
-  if (!wantsOpenPullRequestList(query)) return undefined;
-  const openPullRequests = records.slice().sort((a, b) => (b.number ?? 0) - (a.number ?? 0));
-  const displayed = openPullRequests.slice(0, 100);
+function githubSummaryFile(selection: RecordSelection, query: string): WorkspaceFile | undefined {
+  if (!wantsOpenPullRequestList(query) || !selection.parsedRecords) return undefined;
+  const { summaryRecords: displayed, openPulls } = selection;
   const lines = [
-    "# Open GitHub pull requests",
+    "# GitHub snapshot of open pull requests",
     "",
-    `Total open pull requests in indexed GitHub data: ${openPullRequests.length}.`,
-    displayed.length < openPullRequests.length
+    `Total open pull requests in indexed GitHub data: ${openPulls}.`,
+    displayed.length < openPulls
       ? `Showing newest ${displayed.length}; ask for a narrower topic to search within all indexed PRs.`
       : "Showing all indexed open pull requests.",
     "",
@@ -608,7 +673,7 @@ function recordSearchText(record: SearchRecord): string {
     record.kind === "github" && githubRecordType(record) === "pull request"
       ? "pr prs pull request"
       : "",
-    record.state,
+    record.mergedAt ? "merged" : record.state,
     record.labels?.join(" "),
     record.files?.join(" "),
     record.search,

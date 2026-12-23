@@ -2,6 +2,8 @@ import { allowedOrigins, normalizeDocsReturnTo } from "./auth";
 import {
   buildWorkspace,
   displayPath,
+  fetchArtifact,
+  maxJsonlStreamBytes,
   githubIndexUrl,
   isTimeoutError,
   readWorkspace,
@@ -29,6 +31,7 @@ export const oidcTimeouts = {
 };
 export const artifactTimeouts = {
   headerMs: 60_000,
+  bodyMs: 60_000,
 };
 const authCookieName = "ask_molty_session";
 const authCookieMaxAgeSeconds = 60 * 60 * 24 * 7;
@@ -71,8 +74,8 @@ export default {
       return json(request, { code: "message_too_long", error: "message too long" }, 400);
 
     try {
-      const workspace = await buildWorkspace(env, message);
-      const answer = await answerWithTools(env, message, workspace);
+      const { files: workspace, dataAsOf } = await buildWorkspace(env, message);
+      const answer = await answerWithTools(env, message, workspace, dataAsOf);
       const headers = corsHeaders(request);
       headers.set("Content-Type", "text/plain; charset=utf-8");
       headers.set("Cache-Control", "no-store");
@@ -88,22 +91,27 @@ export default {
   },
 };
 
+type Artifact = { body: Blob | string; headers: Headers; status: number };
+const downloads = new Map<string, Promise<Artifact>>();
+
 async function serveArtifact(request: Request, url: string): Promise<Response> {
   if (!["GET", "HEAD"].includes(request.method))
     return new Response("Method not allowed", { status: 405 });
   const cache = caches.default;
-  const cacheKey = new Request(request.url, { method: "GET" });
+  const cacheUrl = new URL(request.url);
+  cacheUrl.search = "";
+  const cacheKey = new Request(cacheUrl);
   const cached = await cache.match(cacheKey);
   if (cached) return request.method === "HEAD" ? new Response(null, cached) : cached;
 
-  const controller = new AbortController();
-  const headerTimer = setTimeout(() => controller.abort(), artifactTimeouts.headerMs);
-  let upstream: Response;
   try {
-    upstream = await fetch(url, {
-      cf: { cacheEverything: true, cacheTtl: 3600 },
-      signal: controller.signal,
-    });
+    let download = downloads.get(url);
+    if (!download) {
+      download = downloadArtifact(url, cacheKey).finally(() => downloads.delete(url));
+      downloads.set(url, download);
+    }
+    const { body, headers, status } = await download;
+    return new Response(request.method === "HEAD" ? null : body, { headers, status });
   } catch (error) {
     if (isTimeoutError(error)) {
       return new Response(request.method === "HEAD" ? null : "Artifact unavailable: timed out", {
@@ -112,28 +120,72 @@ async function serveArtifact(request: Request, url: string): Promise<Response> {
       });
     }
     throw error;
-  } finally {
-    clearTimeout(headerTimer);
   }
-  if (!upstream.ok)
-    return new Response(`Artifact unavailable: ${upstream.status}`, { status: 502 });
-  const headers = new Headers(upstream.headers);
-  headers.set("Access-Control-Allow-Origin", "*");
-  headers.set("Cache-Control", "public, max-age=300, s-maxage=3600");
-  headers.set("Content-Type", "application/x-ndjson; charset=utf-8");
-  headers.delete("Content-Disposition");
-  const response = new Response(upstream.body, { headers, status: upstream.status });
-  await cache.put(cacheKey, response.clone());
-  return request.method === "HEAD" ? new Response(null, response) : response;
+}
+
+function downloadArtifact(url: string, cacheKey: Request) {
+  return fetchArtifact<Artifact>(
+    url,
+    artifactTimeouts.headerMs,
+    3600,
+    async (upstream, signal) => {
+      if (!upstream.ok || !upstream.body)
+        return {
+          body: `Artifact unavailable: ${upstream.status}`,
+          headers: new Headers({ "Access-Control-Allow-Origin": "*" }),
+          status: 502,
+        };
+      const headers = new Headers(upstream.headers);
+      headers.set("Access-Control-Allow-Origin", "*");
+      headers.set("Cache-Control", "public, max-age=300, s-maxage=3600");
+      headers.set("Content-Type", "application/x-ndjson; charset=utf-8");
+      headers.delete("Content-Disposition");
+      const reader = upstream.body.getReader();
+      let bytes = 0;
+      const cancel = () => {
+        void reader.cancel().catch(() => undefined);
+      };
+      signal.addEventListener("abort", cancel, { once: true });
+      const chunks: Uint8Array[] = [];
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (signal.aborted) throw new Error("Artifact timed out");
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes > maxJsonlStreamBytes) throw new Error("Oversize artifact");
+          chunks.push(value);
+        }
+        if (
+          !bytes ||
+          (!headers.has("Content-Encoding") &&
+            headers.has("Content-Length") &&
+            bytes !== Number(headers.get("Content-Length")))
+        )
+          throw new Error("Incomplete artifact");
+        headers.delete("Content-Encoding");
+        headers.set("Content-Length", String(bytes));
+        const body = new Blob(chunks);
+        chunks.length = 0;
+        await caches.default.put(cacheKey, new Response(body, { headers })).catch(() => undefined);
+        return { body, headers, status: 200 };
+      } finally {
+        signal.removeEventListener("abort", cancel);
+        cancel();
+      }
+    },
+    artifactTimeouts.bodyMs,
+  );
 }
 
 async function answerWithTools(
   env: Env,
   question: string,
   workspace: WorkspaceFile[],
+  dataAsOf?: string,
 ): Promise<string | ReadableStream<Uint8Array>> {
   const messages: OpenAIMessage[] = [
-    { role: "system", content: systemPrompt },
+    { role: "system", content: systemPrompt(dataAsOf) },
     {
       role: "user",
       content: `Question: ${question}
