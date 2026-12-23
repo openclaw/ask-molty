@@ -2,9 +2,9 @@
 
 ## Unreleased
 
+- Publish GitHub states after scanning open items and recent closures. Fill comment excerpts over later runs without delaying state updates.
 - Handle out-of-order PR update timestamps during GitHub backfill without skipping intervening threads.
 - Date GitHub status answers, flag stale or undated snapshots and link to live searches. Add an opt-in hourly refresh of public issues, PRs and comments with a resumable backfill and bounded Worker retrieval.
-
 - Restart an expired OpenClaw ID sign-in once, offer **Sign in again** after a failure, and distinguish expiry, cancellation and other errors with stable codes on sign-in pages and in API responses.
 
 ## 0.2.3 - 2026-12-22

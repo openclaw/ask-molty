@@ -29,6 +29,7 @@ in `openclaw/openclaw:docs/**`.
 - Docs are canonical. Source is implementation truth. GitHub issues/PRs are discussion/status evidence.
 - Gitcrawl SQLite (`ASK_MOLTY_GITCRAWL_DB`) is for local workspace exports only. Hosted refresh uses public GitHub APIs and the built-in Actions token. Keep the Worker free of live issue API calls.
 - Keep the manual default read-only and writes gated on main by `ASK_MOLTY_GITHUB_REFRESH`. Checkpoints must never be served. Verify staging before rotating live and previous assets. Preserve the original fallback and public JSONL route.
+- Bootstrap open items, newest closures and a replay from before the first request. Use GitHub’s pagination cursor and preserve quota for other jobs. Publish verified states before spending spare quota on comment excerpts for the next run.
 - Use first-record `dataAsOf` for the prompt. Missing dates mean outdated. Qualify states by date, warn after seven days and link current lists to GitHub. Keep the refresh byte cap below the stream limit and the list summary bounded.
 - Source files use raw GitHub URLs for on-demand exact reads.
 

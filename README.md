@@ -72,24 +72,36 @@ writes on main. Set it to `false` to stop future writes.
 gh variable set ASK_MOLTY_GITHUB_REFRESH --repo openclaw/ask-molty --body true
 ```
 
-Each run uses the built-in GitHub token to read up to 36 update pages of 100 issues and
-PRs ordered by update time, including changes to old items. It uses the public REST
-API and makes at most 600 requests including release operations. During backfill
-the job defers most comment reads until it knows which threads to keep. Once
-caught up, it spends up to 440 requests per run on comments and missing merge
-dates. The snapshot stays unpublished until all pending details are complete.
+Expect the first snapshot in **one run, about 5–8 minutes from job start** at
+the December 2026 volume. With about 9,900 open items, the workflow reads 99
+pages of open issues and PRs, then about 152 pages of the most recently updated
+closed and merged items to fill 25,000 slots. It checks the same date range in
+the PR feed for updates that GitHub orders differently in the issues feed.
+It replays changes from five minutes before the first request, even if the
+scan resumes in a later run. Subsequent
+hourly scans use the same five-minute overlap with the last snapshot. GitHub’s
+pagination cursor keeps progress independent of out-of-order PR timestamps.
 
-Bootstrap reads open items first, then scans all updates from May 1, 2026.
-The workflow saves GitHub’s pagination cursor between batches because a PR
-can have a later update timestamp than the records that follow it. Incremental
-scans replay five minutes and merge by number.
+The job checks GitHub’s remaining REST quota after each request. It leaves 200
+requests for other workflows, budgets ten for publication, and stops reading after
+800 requests or 15 minutes. If the quota is tight, the next hourly run resumes
+from the Actions cache. Eviction restarts from the last published snapshot.
+A PR with an unknown merge date gets a separate lookup before publication.
+The index omits PRs whose merge status remains unknown.
 
-Each completed scan also checks up to 100 stored threads in rotation for deletions,
-transfers and changed comment counts. At hourly cadence, removals can take about
-11 days to reach the snapshot. A partial scan saves progress in the Actions cache
-tied to the baseline asset ID. Cache eviction resumes from the last live snapshot
-or restarts bootstrap if no dated snapshot exists. Only a completed scan with an
-update in the last 24 hours can go live.
+**Comment excerpts can lag behind state.** The first snapshot includes bodies
+and can ship with all comments pending. After publication, spare requests fetch
+comments for open threads first, newest updates first within each state. The next
+hourly snapshot includes those excerpts. New activity requeues the thread
+and keeps the last excerpts unless the comment count fell. A lower count
+discards those excerpts. At roughly 600 threads per hour, filling a backlog of
+25,000 takes about two days without further changes. Busy periods and API limits
+can extend that time. A dry run reports the snapshot that would be published and
+skips the post-publication work.
+
+Hourly runs also recheck up to 100 stored threads in rotation for deletions,
+transfers and changed comment counts. Removals can take about 11 days to reach
+the snapshot. Only a completed scan with an update in the last 24 hours can go live.
 
 The index keeps all open items and fills the rest of
 25,000 slots with the most recently updated closed or merged items. It includes
